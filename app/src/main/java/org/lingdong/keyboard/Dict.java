@@ -65,6 +65,14 @@ public final class Dict {
     private final Map<String, List<Integer>> byInitialsT9Exact = new HashMap<>();
     private final Map<String, List<Integer>> byFirstChar = new HashMap<>();
     private final Map<String, Integer> bestByT9 = new HashMap<>();
+    private final Map<String, Integer> bestByInitialsT9 = new HashMap<>();
+    private final Map<String, String> charPinyin = new HashMap<>();
+    private final Map<String, Integer> bigram = new HashMap<>();
+    private final Map<String, Integer> trigram = new HashMap<>();
+    // all pinyin syllables occurring in the dictionary (for the
+    // nine-grid left-column syllable options, iFlytek style)
+    private static final String SYLLABLES = "a ai an ang ao ba bai ban bang bao bei ben beng bi bian biang biao bie bin bing bo bu ca cai can cang cao ce cei cen ceng cha chai chan chang chao che chen cheng chi chong chou chu chua chuai chuan chuang chui chun chuo ci cong cou cu cuan cui cun cuo da dai dan dang dao de dei den deng di dia dian diao die ding diu dong dou du duan dui dun duo e ei en eng er fa fan fang fei fen feng fiao fo fou fu ga gai gan gang gao ge gei gen geng gong gou gu gua guai guan guang gui gun guo ha hai han hang hao he hei hen heng hong hou hu hua huai huan huang hui hun huo ji jia jian jiang jiao jie jin jing jiong jiu ju juan jue jun ka kai kan kang kao ke kei ken keng kong kou ku kua kuai kuan kuang kui kun kuo la lai lan lang lao le lei leng li lia lian liang liao lie lin ling liu lo long lou lu luan lun luo lv lve ma mai man mang mao me mei men meng mi mian miao mie min ming miu mo mou mu na nai nan nang nao ne nei nen neng ni nian niang niao nie nin ning niu nong nou nu nuan nuo nv nve o ou pa pai pan pang pao pei pen peng pi pian piao pie pin ping po pou pu qi qia qian qiang qiao qie qin qing qiong qiu qu quan que qun ran rang rao re ren reng ri rong rou ru rua ruan rui run ruo sa sai san sang sao se sen seng sha shai shan shang shao she shei shen sheng shi shou shu shua shuai shuan shuang shui shun shuo si song sou su suan sui sun suo ta tai tan tang tao te tei teng ti tian tiao tie ting tong tou tu tuan tui tun tuo wa wai wan wang wei wen weng wo wu xi xia xian xiang xiao xie xin xing xiong xiu xu xuan xue xun ya yan yang yao ye yi yin ying yo yong you yu yuan yue yun za zai zan zang zao ze zei zen zeng zha zhai zhan zhang zhao zhe zhei zhen zheng zhi zhong zhou zhu zhua zhuai zhuan zhuang zhui zhun zhuo zi zong zou zu zuan zui zun zuo";
+    private final Map<String, Integer> syllableWeights = new HashMap<>();
     private volatile boolean ready = false;
     private volatile boolean t9Ready = false;
 
@@ -92,6 +100,30 @@ public final class Dict {
     public synchronized void load(Context ctx) {
         try {
             load(ctx.getAssets().open("dict.txt"));
+        } catch (Exception e) {
+        }
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(
+                ctx.getAssets().open("bigram.txt"), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                String[] parts = line.split("\t");
+                if (parts.length == 3) {
+                    bigram.put(parts[0] + "\u0001" + parts[1],
+                            Integer.parseInt(parts[2]));
+                }
+            }
+        } catch (Exception e) {
+        }
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(
+                ctx.getAssets().open("trigram.txt"), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = br.readLine()) != null) {
+                String[] parts = line.split("\t");
+                if (parts.length == 4) {
+                    trigram.put(parts[0] + "\u0001" + parts[1] + "\u0001" + parts[2],
+                            Integer.parseInt(parts[3]));
+                }
+            }
         } catch (Exception e) {
         }
     }
@@ -181,9 +213,23 @@ public final class Dict {
             }
             if (words[i].length() > 1) {
                 addToIndex(byInitialsExact, initials[i], i);
-                addToIndex(byInitialsT9Exact,
-                        intern(intern, toT9(initials[i])), i);
+                String iniCode = intern(intern, toT9(initials[i]));
+                addToIndex(byInitialsT9Exact, iniCode, i);
+                Integer bestIni = bestByInitialsT9.get(iniCode);
+                if (bestIni == null || weights[i] > weights[bestIni]) {
+                    bestByInitialsT9.put(iniCode, i);
+                }
                 addToIndex(byFirstChar, words[i].substring(0, 1), i);
+            }
+        }
+        for (int i = 0; i < words.length; i++) {
+            if (words[i].length() == 1) {
+                String existing = charPinyin.get(words[i]);
+                if (existing == null) charPinyin.put(words[i], pinyin[i]);
+                Integer w = syllableWeights.get(pinyin[i]);
+                if (w == null || weights[i] > w) {
+                    syllableWeights.put(pinyin[i], weights[i]);
+                }
             }
         }
         byT9 = new Integer[words.length];
@@ -261,8 +307,10 @@ public final class Dict {
         }
 
         // 3) exact + prefix matches over joined pinyin
+        // 精确匹配和前缀匹配合并排序：没打完编码时高频词也能靠前，
+        // 精确匹配带加分保持优先
         PriorityQueue<Candidate> exact = topQueue(limit);
-        PriorityQueue<Candidate> prefix = topQueue(limit);
+        PriorityQueue<Candidate> prefix = exact;
         int start = lowerBound(input);
         for (int i = start; i < pinyin.length && pinyin[i].startsWith(input); i++) {
             double s = scoreOf(i);
@@ -275,7 +323,6 @@ public final class Dict {
             }
         }
         drain(exact, out, seen);
-        drain(prefix, out, seen);
 
         // 4) initials (jianpin) matches, e.g. "nh" -> ni hao
         if (input.length() >= 2 && out.size() < limit) {
@@ -510,8 +557,14 @@ public final class Dict {
         HashSet<String> seen = new HashSet<>();
 
         if (digits.length() >= 4) {
-            Candidate sentence = segmentT9(digits);
-            if (sentence != null && seen.add(sentence.word)) out.add(sentence);
+            int sentenceCount = 0;
+            for (Candidate sentence : segmentT9Top(digits, 16)) {
+                if (sentenceCount >= 3) break;
+                if (seen.add(sentence.word)) {
+                    out.add(sentence);
+                    sentenceCount++;
+                }
+            }
         }
         addUserWords(digits, true, out, seen);
 
@@ -532,12 +585,12 @@ public final class Dict {
         }
         // initials matches compete with exact matches: typing 64 should
         // surface 你好, not only single characters with code 64
-        if (digits.length() >= 2) {
+        if (digits.length() >= 2 && digits.length() <= 6) {
             List<Integer> hits = byInitialsT9Exact.get(digits);
             if (hits != null) {
                 for (int i : hits) {
                     offer(exact, new Candidate(words[i], digits.length(),
-                            scoreOf(i) + 4.0), limit);
+                            scoreOf(i) + 1.0), limit);
                 }
             }
         }
@@ -547,35 +600,293 @@ public final class Dict {
         return out;
     }
 
-    private Candidate segmentT9(String digits) {
-        int n = digits.length();
-        double[] dp = new double[n + 1];
-        int[] prev = new int[n + 1];
-        int[] pick = new int[n + 1];
-        Arrays.fill(dp, -1e18);
-        dp[0] = 0;
-        for (int i = 0; i < n; i++) {
-            if (dp[i] <= -1e17) continue;
-            int maxLen = Math.min(n, i + 12);
-            for (int j = i + 2; j <= maxLen; j++) {
-                Integer idx = bestByT9.get(digits.substring(i, j));
-                if (idx == null) continue;
-                double v = dp[i] + Math.log((Math.min(weights[idx], 2000000) + 1.0) / 3.0e7) - 0.3;
-                if (v > dp[j]) {
-                    dp[j] = v;
-                    prev[j] = i;
-                    pick[j] = idx;
+    /**
+     * Syllable options for the nine-grid left column: syllables whose
+     * T9 code is a prefix of the input (e.g. 64426 -> ni, mi), plus
+     * the single letters on the first key (m, n, o).
+     */
+    public List<String> t9Syllables(String digits) {
+        List<String> out = new ArrayList<>();
+        if (digits == null || digits.isEmpty()) return out;
+        List<String> syl = new ArrayList<>();
+        for (String s : SYLLABLES.split(" ")) {
+            if (s.length() >= 2 && digits.startsWith(toT9(s))) syl.add(s);
+        }
+        Collections.sort(syl, new Comparator<String>() {
+            public int compare(String a, String b) {
+                if (a.length() != b.length()) {
+                    return Integer.compare(b.length(), a.length());
+                }
+                int wa = syllableWeights.containsKey(a)
+                        ? syllableWeights.get(a) : 0;
+                int wb = syllableWeights.containsKey(b)
+                        ? syllableWeights.get(b) : 0;
+                return Integer.compare(wb, wa);
+            }
+        });
+        out.addAll(syl);
+        String first = "2abc 3def 4ghi 5jkl 6mno 7pqrs 8tuv 9wxyz";
+        for (String group : first.split(" ")) {
+            if (group.charAt(0) == digits.charAt(0)) {
+                for (int i = 1; i < group.length(); i++) {
+                    String letter = group.substring(i, i + 1);
+                    if (!out.contains(letter)) out.add(letter);
                 }
             }
         }
-        if (dp[n] <= -1e17 || prev[n] == 0) return null;
-        StringBuilder sb = new StringBuilder();
-        ArrayList<String> parts = new ArrayList<>();
-        for (int pos = n; pos > 0; pos = prev[pos]) {
-            parts.add(words[pick[pos]]);
+        return out.size() > 8 ? out.subList(0, 8) : out;
+    }
+
+    /** T9 candidates whose pinyin starts with the confirmed syllables. */
+    public List<Candidate> queryT9PinyinPrefix(String digits,
+            String pinyinPrefix, int limit) {
+        ArrayList<Candidate> out = new ArrayList<>();
+        if (!ready || digits.isEmpty()) return out;
+        PriorityQueue<Candidate> q = topQueue(limit);
+        if (t9Ready) {
+            int start = lowerBoundT9(digits);
+            for (int j = start; j < byT9.length; j++) {
+                int i = byT9[j];
+                if (!t9[i].startsWith(digits)) break;
+                if (pinyin[i].startsWith(pinyinPrefix)) {
+                    double sc = scoreOf(i)
+                            + (t9[i].length() == digits.length() ? 3.0 : 0);
+                    offer(q, new Candidate(words[i], digits.length(), sc),
+                            limit);
+                }
+            }
         }
-        for (int i = parts.size() - 1; i >= 0; i--) sb.append(parts.get(i));
-        return new Candidate(sb.toString(), n, 50.0, 0);
+        drain(q, out, new HashSet<String>());
+        return out;
+    }
+
+    /** Pinyin of a word or phrase, for display above candidates. */
+    public String pinyinOf(String word) {
+        if (word == null || word.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        int pos = 0;
+        while (pos < word.length()) {
+            String bestPy = null;
+            int bestLen = 0;
+            List<Integer> pool = byFirstChar.get(word.substring(pos, pos + 1));
+            if (pool != null) {
+                for (int i : pool) {
+                    if (words[i].length() > bestLen
+                            && word.startsWith(words[i], pos)) {
+                        bestPy = pinyin[i];
+                        bestLen = words[i].length();
+                    }
+                }
+            }
+            if (bestPy == null) {
+                bestPy = charPinyin.get(word.substring(pos, pos + 1));
+                if (bestPy == null) break;
+                bestLen = 1;
+            }
+            sb.append(segmentLetters(bestPy)).append('\'');
+            pos += bestLen;
+        }
+        return pos == word.length() ? sb.substring(0, sb.length() - 1) : "";
+    }
+
+    /** Split a pinyin string into syllables with apostrophes. */
+    public String segmentLetters(String py) {
+        int n = py.length();
+        double[] dp = new double[n + 1];
+        int[] from = new int[n + 1];
+        java.util.Arrays.fill(dp, -1e18);
+        dp[0] = 0;
+        for (int i = 0; i < n; i++) {
+            if (dp[i] < -1e17) continue;
+            for (int len = 1; len <= 6 && i + len <= n; len++) {
+                String syl = py.substring(i, i + len);
+                if (!SYLLABLES.contains(syl)) continue;
+                double v = dp[i] + len * len - (len == 1 ? 4 : 0);
+                if (v > dp[i + len]) { dp[i + len] = v; from[i + len] = i; }
+            }
+        }
+        if (dp[n] < -1e17) return py;
+        StringBuilder sb = new StringBuilder();
+        int pos = n;
+        java.util.List<String> parts = new java.util.ArrayList<>();
+        while (pos > 0) { parts.add(0, py.substring(from[pos], pos)); pos = from[pos]; }
+        for (int i = 0; i < parts.size(); i++) {
+            if (i > 0) sb.append('\'');
+            sb.append(parts.get(i));
+        }
+        return sb.toString();
+    }
+
+    /** Segmented pinyin for display, e.g. 7487832 -> shu'ru'fa. */
+    public String t9PinyinDisplay(String digits) {
+        if (digits == null || digits.isEmpty()) return "";
+        int n = digits.length();
+        double[] dp = new double[n + 1];
+        int[] prev = new int[n + 1];
+        String[] pick = new String[n + 1];
+        Arrays.fill(dp, -1e18);
+        dp[0] = 0;
+        String[] syls = SYLLABLES.split(" ");
+        for (int i = 0; i < n; i++) {
+            if (dp[i] <= -1e17) continue;
+            for (String syl : syls) {
+                String code = toT9(syl);
+                int j = i + code.length();
+                if (j > n || !digits.startsWith(code, i)) continue;
+                Integer w = syllableWeights.get(syl);
+                double v = dp[i] + Math.log((w == null ? 0 : w) + 1.0) - 0.5
+                        - (syl.length() == 1 ? 6.0 : 0);
+                if (v > dp[j]) {
+                    dp[j] = v;
+                    prev[j] = i;
+                    pick[j] = syl;
+                }
+            }
+        }
+        if (dp[n] <= -1e17) return digits;
+        ArrayList<String> parts = new ArrayList<>();
+        for (int pos = n; pos > 0; pos = prev[pos]) parts.add(pick[pos]);
+        StringBuilder sb = new StringBuilder();
+        for (int i = parts.size() - 1; i >= 0; i--) {
+            if (sb.length() > 0) sb.append('\'');
+            sb.append(parts.get(i));
+        }
+        return sb.toString();
+    }
+
+    /** T9 candidates restricted to words starting with a syllable. */
+    public List<Candidate> queryT9Syllable(String digits, String syllable,
+            int limit) {
+        ArrayList<Candidate> out = new ArrayList<>();
+        if (!ready || digits.isEmpty()) return out;
+        PriorityQueue<Candidate> q = topQueue(limit);
+        if (t9Ready) {
+            int start = lowerBoundT9(digits);
+            for (int j = start; j < byT9.length; j++) {
+                int i = byT9[j];
+                if (!t9[i].startsWith(digits)) break;
+                if (pinyin[i].startsWith(syllable)) {
+                    double sc = scoreOf(i)
+                            + (t9[i].length() == digits.length() ? 3.0 : 0);
+                    offer(q, new Candidate(words[i], digits.length(), sc),
+                            limit);
+                }
+            }
+        } else {
+            for (int i = 0; i < words.length; i++) {
+                if (toT9(pinyin[i]).startsWith(digits)
+                        && pinyin[i].startsWith(syllable)) {
+                    offer(q, new Candidate(words[i], digits.length(),
+                            scoreOf(i)), limit);
+                }
+            }
+        }
+        drain(q, out, new HashSet<String>());
+        return out;
+    }
+
+    private Candidate greedySegmentT9(String digits) {
+        StringBuilder sb = new StringBuilder();
+        int pos = 0;
+        while (pos < digits.length()) {
+            Integer best = null;
+            int bestLen = 0;
+            int maxLen = Math.min(digits.length(), pos + 12);
+            for (int j = pos + 2; j <= maxLen; j++) {
+                Integer idx = bestByT9.get(digits.substring(pos, j));
+                if (idx != null) {
+                    best = idx;
+                    bestLen = j - pos;
+                }
+            }
+            if (best == null) {
+                // 退到单音节最佳字
+                for (int j = pos + 1; j <= Math.min(digits.length(), pos + 4); j++) {
+                    Integer idx = bestByT9.get(digits.substring(pos, j));
+                    if (idx != null) {
+                        best = idx;
+                        bestLen = j - pos;
+                    }
+                }
+            }
+            if (best == null) return sb.length() > 0
+                    ? new Candidate(sb.toString(), pos, 40.0, 0) : null;
+            sb.append(words[best]);
+            pos += bestLen;
+        }
+        return sb.length() > 0
+                ? new Candidate(sb.toString(), digits.length(), 40.0, 0)
+                : null;
+    }
+
+    private List<Candidate> segmentT9Top(String digits, int topK) {
+        int n = digits.length();
+        // beam search: keep topK partial sentences per position
+        List<List<Object[]>> beam = new ArrayList<>();
+        for (int i = 0; i <= n; i++) beam.add(new ArrayList<>());
+        beam.get(0).add(new Object[]{0.0, "", "", ""});
+        String func = "的了是在和有我他她它们这那不也就都而及与或但如果因为所以";
+        for (int i = 0; i < n; i++) {
+            if (beam.get(i).isEmpty()) continue;
+            int maxLen = Math.min(n, i + 12);
+            for (int j = i + 1; j <= maxLen; j++) {
+                String sub = digits.substring(i, j);
+                Integer idx = bestByT9.get(sub);
+                Integer ini = j - i >= 2 ? bestByInitialsT9.get(sub) : null;
+                for (Object[] state : beam.get(i)) {
+                    double base = (Double) state[0];
+                    String text = (String) state[1];
+                    String last = (String) state[2];
+                    String prev = (String) state[3];
+                    if (idx != null) {
+                        double v = base + Math.log((Math.min(weights[idx], 2000000) + 1.0) / 3.0e7)
+                                - 2.0 + words[idx].length() * 1.6
+                                - (words[idx].length() == 1 && !func.contains(words[idx]) ? 3.0 : 0);
+                        Integer bg = last.isEmpty() ? null
+                                : bigram.get(last + "\u0001" + words[idx]);
+                        if (bg != null) v += Math.log(bg + 1.0) * 0.6;
+                        Integer tg = prev.isEmpty() ? null : trigram.get(
+                                prev + "\u0001" + last + "\u0001" + words[idx]);
+                        if (tg != null) v += Math.log(tg + 1.0) * 0.8;
+                        addBeam(beam.get(j), v, text + words[idx], words[idx], last, topK);
+                    }
+                    if (ini != null && !ini.equals(idx)) {
+                        double v = base + Math.log((Math.min(weights[ini], 2000000) + 1.0) / 3.0e7)
+                                - 4.0 + words[ini].length() * 1.6
+                                - (words[ini].length() == 1 && !func.contains(words[ini]) ? 3.0 : 0);
+                        Integer bg2 = last.isEmpty() ? null
+                                : bigram.get(last + "\u0001" + words[ini]);
+                        if (bg2 != null) v += Math.log(bg2 + 1.0) * 0.6;
+                        Integer tg2 = prev.isEmpty() ? null : trigram.get(
+                                prev + "\u0001" + last + "\u0001" + words[ini]);
+                        if (tg2 != null) v += Math.log(tg2 + 1.0) * 0.8;
+                        addBeam(beam.get(j), v, text + words[ini], words[ini], last, topK);
+                    }
+                }
+            }
+        }
+        List<Candidate> out = new ArrayList<>();
+        HashSet<String> seen = new HashSet<>();
+        for (Object[] state : beam.get(n)) {
+            String text = (String) state[1];
+            if (!text.isEmpty() && seen.add(text)) {
+                out.add(new Candidate(text, n, 50.0 - out.size(), 0));
+            }
+        }
+        return out;
+    }
+
+    private void addBeam(List<Object[]> list, double score, String text,
+                         String last, String prev, int topK) {
+        for (Object[] e : list) {
+            if (e[1].equals(text)) {
+                if (score > (Double) e[0]) { e[0] = score; e[2] = last; e[3] = prev; }
+                return;
+            }
+        }
+        list.add(new Object[]{score, text, last, prev});
+        list.sort((a, b) -> Double.compare((Double) b[0], (Double) a[0]));
+        while (list.size() > topK) list.remove(list.size() - 1);
     }
 
     // ---- association (next-word prediction) ----

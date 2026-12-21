@@ -4,7 +4,9 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.Rect;
 import android.graphics.RectF;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.MotionEvent;
@@ -13,6 +15,7 @@ import android.view.ViewGroup;
 import android.view.ViewParent;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -100,6 +103,29 @@ private final List<Key> sideKeys = new ArrayList<>();
 private String enterLabel = "换行";
 private Mode mode = Mode.ZH;
 private Mode returnMode = Mode.ZH;
+private Mode zhReturnMode = Mode.ZH; // 中文键盘形态：26键或九键
+private boolean enNumRow; // ab 进入的带数字行英文界面
+// nine-grid left column: syllable options while composing (null = punctuation)
+private java.util.List<String> t9SideOptions = null;
+private boolean composingActive = false;
+
+public void setT9SideOptions(java.util.List<String> options) {
+t9SideOptions = (options == null || options.isEmpty())? null: options;
+if (mode == Mode.T9) {
+buildRows();
+invalidate();
+}
+}
+
+public void setComposingActive(boolean active) {
+if (composingActive != active) {
+composingActive = active;
+if (mode == Mode.T9 || mode == Mode.EN_T9) {
+buildRows();
+invalidate();
+}
+}
+}
 private boolean caps = false;
 private boolean capsLock = false;
 private int symbolPage = 0;
@@ -267,6 +293,10 @@ requestLayout();
 invalidate();
 }
 
+public void setZhReturnMode(Mode m) {
+zhReturnMode = m;
+}
+
 public Mode getReturnMode() {
 return returnMode;
 }
@@ -284,12 +314,28 @@ invalidate();
 public boolean handleInternal(String code) {
 switch (code) {
 case "MODE_EN":
+if (mode == Mode.T9) zhReturnMode = Mode.T9;
+else if (mode == Mode.ZH) zhReturnMode = Mode.ZH;
+enNumRow = false;
+setMode(Mode.EN);
+return true;
+case "MODE_EN_NUM":
+zhReturnMode = Mode.T9;
+enNumRow = true;
 setMode(Mode.EN);
 return true;
 case "MODE_ZH":
+// 切回中文形态以配置为准：九键配置回九键，26键配置回26键
+zhReturnMode = Prefs.integer(getContext(), Prefs.KEY_ZH_LAYOUT, 0) == 1
+? Mode.T9: Mode.ZH;
+setMode(zhReturnMode);
+return true;
+case "MODE_ZH26":
+zhReturnMode = Mode.ZH;
 setMode(Mode.ZH);
 return true;
 case "MODE_T9":
+zhReturnMode = Mode.T9;
 setMode(Mode.T9);
 return true;
 case "MODE_EN_T9":
@@ -379,6 +425,20 @@ String label = isCaps()? ch.toUpperCase(): ch;
 key = new Key(label, "CHAR:" + label);
 }
 String lp = LONG_PRESS.get(ch);
+if (lp != null && mode == Mode.ZH) {
+    // 中文模式长按标点出全角，英文模式出半角
+    switch (lp) {
+        case ":": lp = "："; break;
+        case ";": lp = "；"; break;
+        case "!": lp = "！"; break;
+        case "?": lp = "？"; break;
+        case "\"": lp = "“"; break;
+        case "'": lp = "‘"; break;
+        case "(": lp = "（"; break;
+        case ")": lp = "）"; break;
+        default: break;
+    }
+}
 if (lp != null) key.longPress(lp);
 row.add(key);
 }
@@ -386,10 +446,11 @@ return row;
 }
 
 private void addLetterRows(boolean zh) {
-if (numberRow) {
+boolean enFromT9 = !zh && enNumRow;
+if (numberRow || enFromT9) {
 List<Key> numRow = new ArrayList<>();
 for (String d : new String[]{"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"}) {
-numRow.add(new Key(d, "CHAR:" + d));
+numRow.add(new Key(d, "CHAR:" + d).noBackground().textLabel());
 }
 rows.add(numRow);
 }
@@ -416,6 +477,17 @@ r4.add(new Key("，", "CHAR:，").textLabel());
 r4.add(new Key("空格", "SPACE").textLabel());
 r4.add(new Key("。", "CHAR:。").textLabel());
 r4.add(new Key("符", "MODE_SYM").accent().textLabel());
+} else if (enFromT9) {
+// 讯飞式：123 符 @ 空格 . 回车 返回（蓝色，点返回回九键）
+r4.add(new Key("123", "MODE_NUM").accent().textLabel());
+r4.add(new Key("符", "MODE_SYM").accent().textLabel());
+r4.add(new Key("@", "CHAR:@").textLabel());
+r4.add(new Key("空格", "SPACE").textLabel());
+r4.add(new Key(".", "CHAR:.").textLabel());
+r4.add(new Key("ENTER", "ENTER").accent());
+r4.add(new Key("返回", "MODE_ZH").accent().textLabel());
+rows.add(r4);
+return;
 } else {
 r4.add(new Key("123", "MODE_NUM").accent().textLabel());
 r4.add(new Key("中/英", "MODE_ZH").accent().textLabel());
@@ -434,14 +506,18 @@ String[][] grid = {
 {"4", "5", "6", "-", "×"},
 {"7", "8", "9", "*", "÷"},
 {".", "0", "%", "=", "/"},
-{(returnMode == Mode.EN || returnMode == Mode.EN_T9)? "ABC": "中文", "空格", "，", "。", "ENTER"},
+{(returnMode == Mode.EN || returnMode == Mode.EN_T9)? "ABC": "中文", "空格",
+ (returnMode == Mode.EN || returnMode == Mode.EN_T9)? ",": "，",
+ (returnMode == Mode.EN || returnMode == Mode.EN_T9)? ".": "。", "ENTER"},
 };
 String[][] codes = {
 {"CHAR:1", "CHAR:2", "CHAR:3", "CHAR:+", "DEL"},
 {"CHAR:4", "CHAR:5", "CHAR:6", "CHAR:-", "CHAR:×"},
 {"CHAR:7", "CHAR:8", "CHAR:9", "CHAR:*", "CHAR:÷"},
 {"CHAR:.", "CHAR:0", "CHAR:%", "CHAR:=", "CHAR:/"},
-{"MODE_BACK", "SPACE", "CHAR:，", "CHAR:。", "ENTER"},
+{"MODE_BACK", "SPACE",
+ (returnMode == Mode.EN || returnMode == Mode.EN_T9)? "CHAR:,": "CHAR:，",
+ (returnMode == Mode.EN || returnMode == Mode.EN_T9)? "CHAR:.": "CHAR:。", "ENTER"},
 };
 for (int r = 0; r < grid.length; r++) {
 List<Key> row = new ArrayList<>();
@@ -456,11 +532,16 @@ rows.add(row);
 }
 
 private void addT9Rows(boolean english) {
-// Nine-grid layout modelled on iFlytek: a narrow punctuation
-// column on the left (， 。 ？ ！ …), letter keys without digits
-// (long-press a letter key for its digit), ^_^ opens phrases,
-// "ab" switches to the 26-key layout, and the enter key shows
-// the editor action (搜索 / 发送 / 完成 / 换行 …).
+// Nine-grid layout modelled on the iFlytek screenshot Bbb sent:
+// left column shows pinyin syllable options while composing
+// (mi / ni / m / n / o), punctuation when idle; right column
+// delete / 中/英 / 123 / 清除 (enter label when idle); bottom row
+// ， 空格 。. Letter keys show no digits (long-press for digit).
+if (!english && t9SideOptions != null) {
+for (String syl: t9SideOptions) {
+sideKeys.add(new Key(syl, "T9SYL:" + syl).noBackground().textLabel());
+}
+} else {
 String[][] side = english? new String[][]{
 {",", "CHAR:,"}, {".", "CHAR:."}, {"?", "CHAR:?"},
 {"!", "CHAR:!"}, {"…", "MODE_SYM"},
@@ -470,6 +551,7 @@ String[][] side = english? new String[][]{
 };
 for (String[] seg : side) {
 sideKeys.add(new Key(seg[0], seg[1]).noBackground().textLabel());
+}
 }
 String[][] letters = {
 {"ABC", "2"}, {"DEF", "3"}, {"GHI", "4"}, {"JKL", "5"},
@@ -490,19 +572,34 @@ li++;
 if (r == 0) {
 row.add(new Key("⌫", "DEL").accent());
 } else if (r == 1) {
-row.add(english? new Key("ABC", "MODE_EN").accent().textLabel()
-: new Key("ab", "MODE_ZH").accent().textLabel());
+if (composingActive && !english) {
+row.add(new Key("分词", "T9_SEGMENT").accent().textLabel());
+} else if (english) {
+row.add(new Key("中文", "MODE_T9").accent().textLabel());
+} else {
+row.add(new Key("ab", "MODE_EN_NUM").accent().textLabel());
+}
 } else {
 row.add(new Key("123", "MODE_NUM").accent().textLabel());
 }
 rows.add(row);
 }
 List<Key> r4 = new ArrayList<>();
+if (composingActive) {
+r4.add(new Key(english? ",": "，", english? "CHAR:,": "CHAR:，")
+.textLabel());
+r4.add(new Key("空格", "SPACE").textLabel());
+r4.add(new Key(english? ".": "。", english? "CHAR:.": "CHAR:。")
+.textLabel());
+} else {
 r4.add(new Key("符", "MODE_SYM").accent().textLabel());
 r4.add(new Key("空格", "SPACE").textLabel());
-r4.add(new Key("中/英", english? "MODE_ZH": "MODE_EN")
+r4.add(new Key("中/英", english? "MODE_T9": "MODE_EN")
 .accent().textLabel());
-r4.add(new Key(enterLabel, "ENTER").accent().textLabel());
+}
+r4.add(composingActive
+? new Key("清除", "CLEAR_COMPOSING").accent().textLabel()
+: new Key(enterLabel, "ENTER").accent().textLabel());
 rows.add(r4);
 }
 
@@ -560,13 +657,13 @@ for (Key k: row) totalWeight += weightOf(k);
 // same 10-unit grid as the first row: reserve one extra unit so the
 // half-key indent on each side cannot push the last key off-screen.
 boolean indentRow = (mode == Mode.ZH || mode == Mode.EN)
-&& r == (numberRow? 2: 1);
+&& r == ((numberRow || enNumRow)? 2: 1);
 if (indentRow) totalWeight += 1f;
-if (mode == Mode.T9) totalWeight += 0.62f; // side column
+if (mode == Mode.T9 || mode == Mode.EN_T9) totalWeight += 0.62f; // side column
 float unit = (availW - gap * (row.size() - 1)) / totalWeight;
 float x = pad + offsetX;
-if (mode == Mode.T9) {
-// left punctuation column + 4 columns of keys
+if (mode == Mode.T9 || mode == Mode.EN_T9) {
+// left column (syllables/punctuation) + 4 columns of keys
 float sideW = unit * 0.62f;
 float segH = (rowH * rows.size() - gap) / sideKeys.size();
 for (int i = 0; i < sideKeys.size(); i++) {
@@ -593,15 +690,34 @@ private float weightOf(Key k) {
 // Number pad is a strict grid: every key the same width so
 // columns line up across rows (bottom space key spans wider).
 if (mode == Mode.NUM) return "SPACE".equals(k.code)? 1.6f: 1f;
-if (mode == Mode.T9) {
+if (mode == Mode.T9 || mode == Mode.EN_T9) {
+if ("中/英".equals(k.label) || "符".equals(k.label)
+|| "SPACE".equals(k.code)) return 1.35f;
 switch (k.code) {
 case "DEL":
-case "MODE_ZH":
+case "T9_SEGMENT":
+case "MODE_EN_T9":
+case "MODE_T9":
+case "MODE_EN":
+case "MODE_EN_NUM":
 case "MODE_NUM":
 case "ENTER":
+case "CLEAR_COMPOSING":
 return 1f;   // right-hand column
 default:
-return 1.35f; // letter grid, 符, 空格, 中/英
+return 1.35f; // letter grid, ，, 空格, 。
+}
+}
+if (mode == Mode.EN && enNumRow) {
+switch (k.code) {
+case "SPACE": return 3.0f;
+case "ENTER": return 1.5f;
+case "MODE_ZH": return 1.5f;
+case "MODE_NUM":
+case "MODE_SYM": return 1.0f;
+case "DEL":
+case "SHIFT": return 1.4f;
+default: return 1.0f;
 }
 }
 switch (k.code) {
@@ -676,7 +792,7 @@ for (Key k: allKeys) {
 if (!k.noBackground) {
 rect.set(k.x, k.y, k.x + k.w, k.y + k.h);
 paint.setStyle(Paint.Style.FILL);
-paint.setColor(k == pressed? pressedBg: (k.accent? accentBg: keyBg));
+paint.setColor(k == pressed? pressedBg: ("返回".equals(k.label) && mode == Mode.EN ? 0xFF5B8DEF : (k.accent? accentBg: keyBg)));
 canvas.drawRoundRect(rect, 8f * density, 8f * density, paint);
 } else if (k == pressed) {
 rect.set(k.x, k.y, k.x + k.w, k.y + k.h);
@@ -713,7 +829,7 @@ drawZhEnLabel(canvas, k, cx, cy, scale);
 return;
 }
 paint.setStyle(Paint.Style.FILL);
-paint.setColor(k == pressed && scale == 1f? 0xFFFFFFFF: textColor());
+paint.setColor((k == pressed && scale == 1f) || ("返回".equals(k.label) && mode == Mode.EN) ? 0xFFFFFFFF: textColor());
 paint.setTextAlign(Paint.Align.CENTER);
 if (scale == 1f && k.sublabel != null && longPressEnabled
 && (mode == Mode.ZH || mode == Mode.EN)) {

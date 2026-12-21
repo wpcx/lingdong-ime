@@ -73,7 +73,9 @@ public final class ImeService extends InputMethodService
     private final TradConverter trad = new TradConverter();
 
     private KeyboardView keyboard;
+    private View inputFrame;
     private LinearLayout root;
+    private TextView pinyinLabel;
     private LinearLayout candidateRow;
     private HorizontalScrollView candidateScroll;
     private ScrollView panelScroll;
@@ -84,6 +86,9 @@ public final class ImeService extends InputMethodService
     private final StringBuilder composing = new StringBuilder();
     private List<Dict.Candidate> candidates = Collections.emptyList();
     private boolean associationMode = false;
+    private String t9SyllableFilter = null;
+    private final java.util.List<String> t9Confirmed = new java.util.ArrayList<>();
+    private int candidatePage = 0;
     private int panel = PANEL_NONE;
     private boolean selectMode = false;
 
@@ -110,9 +115,11 @@ public final class ImeService extends InputMethodService
         dict.setUserWords(loadUserWords());
         english.setLearned(englishLearned);
         new Thread(() -> {
-            dict.load(getApplicationContext());
+            // small tables first so English 9-key / 简繁 work immediately;
+            // the big Chinese dictionary loads after them
             english.load(getApplicationContext());
             trad.load(getApplicationContext());
+            dict.load(getApplicationContext());
             if (composing.length() > 0) {
                 new android.os.Handler(getMainLooper())
                         .post(() -> refreshCandidates());
@@ -260,9 +267,16 @@ public final class ImeService extends InputMethodService
 
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(dark ? 0xFF1C1C1E : 0xFFECECF0);
+        root.setBackgroundColor(0x00000000);
         root.setClipChildren(false);
         root.setClipToPadding(false);
+        // 拼音透明行：叠在候选栏上方，不占额外一行（讯飞式）
+        pinyinLabel = new TextView(this);
+        pinyinLabel.setTextSize(16);
+        pinyinLabel.setTextColor(dark ? 0x99CCCCCC : 0x99444444);
+        pinyinLabel.setPadding((int) (20 * density), (int) (1 * density), 0, 0);
+        pinyinLabel.setBackgroundColor(0x00000000);
+        pinyinLabel.setVisibility(View.GONE);
 
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
@@ -331,14 +345,36 @@ public final class ImeService extends InputMethodService
         hideButton.setContentDescription("隐藏键盘");
         hideButton.setOnClickListener(v -> hideKeyboard());
         bar.addView(hideButton);
-        root.addView(bar);
+        FrameLayout barWrap = new FrameLayout(this);
+        barWrap.setBackgroundColor(dark ? 0xCC1C1C1E : 0xCCECECF0);
+        barWrap.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        barWrap.addView(bar);
+        barWrap.addView(pinyinLabel, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.LEFT));
+        root.addView(barWrap);
 
         panelScroll = new ScrollView(this);
+        panelScroll.setBackgroundColor(dark ? 0xFF1C1C1E : 0xFFECECF0);
+        panelScroll.setClipChildren(true);
+        panelScroll.setClipToPadding(true);
+        panelScroll.setFillViewport(true);
+        panelScroll.setClipToOutline(true);
+        panelScroll.setOutlineProvider(new android.view.ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, android.graphics.Outline outline) {
+                outline.setRect(0, 0, view.getWidth(), view.getHeight());
+            }
+        });
         panelScroll.setVisibility(View.GONE);
         panelScroll.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, (int) (196 * density)));
         panelInner = new LinearLayout(this);
         panelInner.setOrientation(LinearLayout.VERTICAL);
+        panelInner.setClipChildren(true);
         panelScroll.addView(panelInner);
         root.addView(panelScroll);
 
@@ -346,11 +382,23 @@ public final class ImeService extends InputMethodService
         keyboard.setListener(this);
         root.addView(keyboard);
 
-        // Preview-bubble overlay; height wraps content (see InputRootLayout)
+        // 全屏透明层：键盘上方区域的点击由输入法接住并收起，
+        // 不穿透到应用界面；键盘内容贴底部（见 InputRootLayout）
         InputRootLayout frame = new InputRootLayout(this);
+        inputFrame = frame;
         frame.setLayoutParams(new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        View spacer = new View(this);
+        spacer.setOnTouchListener((v, event) -> {
+            if (event.getAction() == MotionEvent.ACTION_DOWN) {
+                hideKeyboard();
+            }
+            return true;
+        });
+        frame.addView(spacer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
         frame.addView(root, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -359,7 +407,7 @@ public final class ImeService extends InputMethodService
         keyboard.setPreviewOverlay(overlay);
         frame.addView(overlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
+                ViewGroup.LayoutParams.MATCH_PARENT));
 
         applyPrefs();
         refreshCandidateBar();
@@ -381,12 +429,23 @@ public final class ImeService extends InputMethodService
                 heightScale = 1f;
                 break;
         }
+        int layoutPref = Prefs.integer(this, Prefs.KEY_LAYOUT, 0);
+        int zhLayout = Prefs.integer(this, Prefs.KEY_ZH_LAYOUT, 0);
+        if (layoutPref == 1 && zhLayout != 1) {
+            zhLayout = 1;
+            Prefs.get(this).edit().putInt(Prefs.KEY_ZH_LAYOUT, 1).apply();
+        } else if (layoutPref == 0 && zhLayout != 0) {
+            zhLayout = 0;
+            Prefs.get(this).edit().putInt(Prefs.KEY_ZH_LAYOUT, 0).apply();
+        }
+        keyboard.setZhReturnMode(zhLayout == 1
+                ? KeyboardView.Mode.T9 : KeyboardView.Mode.ZH);
         keyboard.applyConfig(dark, Prefs.accentColor(this), heightScale,
                 Prefs.integer(this, Prefs.KEY_ONE_HAND, 0),
                 Prefs.bool(this, Prefs.KEY_NUMBER_ROW, false),
                 Prefs.bool(this, Prefs.KEY_LONG_PRESS, true));
         if (root != null) {
-            root.setBackgroundColor(dark ? 0xFF1C1C1E : 0xFFECECF0);
+            root.setBackgroundColor(0x00000000);
         }
         if (expandButton != null) expandButton.invalidate();
         // user dictionary may have been edited in settings
@@ -402,6 +461,7 @@ public final class ImeService extends InputMethodService
         panel = PANEL_NONE;
         selectMode = false;
         if (panelScroll != null) panelScroll.setVisibility(View.GONE);
+        if (keyboard != null) keyboard.setVisibility(View.VISIBLE);
         expandUp = true;
         if (expandButton != null) expandButton.invalidate();
 
@@ -432,10 +492,12 @@ public final class ImeService extends InputMethodService
                         keyboard.setMode(KeyboardView.Mode.T9);
                         break;
                     case 2:
-                        keyboard.setMode(KeyboardView.Mode.EN);
-                        break;
                     case 3:
-                        keyboard.setMode(KeyboardView.Mode.EN_T9);
+                        // 英文是临时切换，重新打开键盘回到中文形态
+                        keyboard.setMode(Prefs.integer(this,
+                                Prefs.KEY_ZH_LAYOUT, 0) == 1
+                                ? KeyboardView.Mode.T9
+                                : KeyboardView.Mode.ZH);
                         break;
                     default:
                         keyboard.setMode(KeyboardView.Mode.ZH);
@@ -481,54 +543,30 @@ public final class ImeService extends InputMethodService
     }
 
     @Override
-    public void onWindowShown() {
-        super.onWindowShown();
-        watchOutsideTouches();
-    }
-
-    /**
-     * Tapping anywhere outside the keyboard (the app area above it)
-     * hides the keyboard. FLAG_WATCH_OUTSIDE_TOUCH makes the system
-     * also deliver an ACTION_OUTSIDE event to this window; the touch
-     * itself still goes to the app underneath, so taps keep working
-     * normally (including tapping another input field, which
-     * re-opens the keyboard for that field).
-     */
-    private void watchOutsideTouches() {
+    public void onComputeInsets(Insets outInsets) {
+        super.onComputeInsets(outInsets);
         try {
-            android.view.Window window = getWindow().getWindow();
-            if (window == null) return;
-            window.addFlags(WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
-                    | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL);
-            window.getDecorView().setOnTouchListener((v, event) -> {
-                if (event.getAction() == MotionEvent.ACTION_OUTSIDE) {
-                    hideKeyboard();
-                }
-                return false;
-            });
+            if (inputFrame == null || root == null) return;
+            int top = inputFrame.getHeight() - root.getHeight();
+            if (top < 0) top = 0;
+            outInsets.contentTopInsets = top;
+            outInsets.visibleTopInsets = top;
+            outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_FRAME;
         } catch (Exception ignored) {
-            // The ∨ button still works if this ever fails.
         }
     }
 
-    @Override
-    public boolean onKeyDown(int keyCode, KeyEvent event) {
-        if (keyCode == KeyEvent.KEYCODE_BACK) {
-            if (panel != PANEL_NONE) {
-                showPanel(PANEL_NONE);
-            } else if (composing.length() > 0) {
-                composing.setLength(0);
-                InputConnection ic = getCurrentInputConnection();
-                if (ic != null) ic.finishComposingText();
-                candidates = Collections.emptyList();
-                associationMode = false;
-                refreshCandidateBar();
-            } else {
-                hideKeyboard();
-            }
-            return true;
+    private void feedback() {
+        try {
+            if (!Prefs.bool(this, Prefs.KEY_VIBRATE, true)) return;
+            Vibrator v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (v == null) return;
+            int strength = Prefs.integer(this, Prefs.KEY_VIBRATE_STRENGTH, 1);
+            long ms = strength == 0 ? 8 : strength == 2 ? 30 : 16;
+            v.vibrate(android.os.VibrationEffect.createOneShot(ms,
+                    android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+        } catch (Exception ignored) {
         }
-        return super.onKeyDown(keyCode, event);
     }
 
 // ---- key handling ----
@@ -543,12 +581,20 @@ clearAssociation();
 showPanel(PANEL_NONE);
 // remember 26-key vs nine-grid choice
 int layout = -1;
-if (code.equals("MODE_ZH")) layout = 0;
-else if (code.equals("MODE_T9")) layout = 1;
-else if (code.equals("MODE_EN")) layout = 2;
-else if (code.equals("MODE_EN_T9")) layout = 3;
+switch (keyboard.getMode()) {
+case ZH: layout = 0; break;
+case T9: layout = 1; break;
+case EN: layout = 2; break;
+case EN_T9: layout = 3; break;
+default: break;
+}
 if (layout >= 0) {
 Prefs.get(this).edit().putInt(Prefs.KEY_LAYOUT, layout).apply();
+}
+if (code.equals("MODE_ZH26")) {
+Prefs.get(this).edit().putInt(Prefs.KEY_ZH_LAYOUT, 0).apply();
+} else if (code.equals("MODE_T9")) {
+Prefs.get(this).edit().putInt(Prefs.KEY_ZH_LAYOUT, 1).apply();
 }
 refreshCandidateBar();
 }
@@ -564,7 +610,35 @@ InputConnection ic = getCurrentInputConnection();
 if (ic == null) return;
 KeyboardView.Mode mode = keyboard.getMode();
 
+if (code.startsWith("T9SYL:")) {
+String syl = code.substring(6);
+if (syl.length() >= 2) {
+t9Confirmed.add(syl);
+t9SyllableFilter = String.join("", t9Confirmed);
+} else {
+t9SyllableFilter = String.join("", t9Confirmed) + syl;
+}
+refreshCandidates();
+return;
+}
+if (code.equals("CLEAR_COMPOSING")) {
+composing.setLength(0);
+t9SyllableFilter = null;
+t9Confirmed.clear();
+ic.finishComposingText();
+candidates = Collections.emptyList();
+associationMode = false;
+refreshCandidateBar();
+keyboard.setT9SideOptions(null);
+keyboard.setComposingActive(false);
+return;
+}
+if (code.equals("T9_SEGMENT")) {
+segmentT9Composing(ic);
+return;
+}
 if (code.startsWith("T9:")) {
+t9SyllableFilter = null;
 composing.append(code.substring(3));
 ic.setComposingText(composing.toString(), 1);
 refreshCandidates();
@@ -604,13 +678,15 @@ return;
 
 switch (code) {
 case "DEL":
+t9SyllableFilter = null;
 if (composing.length() > 0) {
 composing.deleteCharAt(composing.length() - 1);
 if (composing.length() == 0) {
 ic.finishComposingText();
 candidates = Collections.emptyList();
 associationMode = false;
-} else {
+} else if (mode != KeyboardView.Mode.T9
+&& mode != KeyboardView.Mode.EN_T9) {
 ic.setComposingText(composing.toString(), 1);
 }
 refreshCandidates();
@@ -755,8 +831,18 @@ keyboard.afterLetter();
 private void commitComposingRaw() {
 if (composing.length() == 0) return;
 InputConnection ic = getCurrentInputConnection();
-if (ic!= null) {
+if (ic != null) {
+KeyboardView.Mode m = keyboard.getMode();
+if (m == KeyboardView.Mode.T9 || m == KeyboardView.Mode.EN_T9) {
+// 九宫格编码串不上屏：有候选上最佳候选，没有就丢弃
+if (!candidates.isEmpty()) {
+ic.commitText(displayWord(candidates.get(0)), 1);
+} else {
+ic.finishComposingText();
+}
+} else {
 ic.commitText(composing.toString(), 1);
+}
 }
 composing.setLength(0);
 candidates = Collections.emptyList();
@@ -822,15 +908,13 @@ keyboard.afterLetter();
 composing.setLength(0);
 ic.finishComposingText();
 
-// next-word association for Chinese
-if (chinese && Prefs.bool(this, Prefs.KEY_ASSOCIATION, true)
-&& c.word.length() >= 1 && isCjk(c.word.charAt(0))) {
-candidates = dict.queryAssociation(c.word, 12);
-associationMode =!candidates.isEmpty();
-} else {
 candidates = Collections.emptyList();
 associationMode = false;
-}
+t9SyllableFilter = null;
+t9Confirmed.clear();
+keyboard.setT9SideOptions(null);
+keyboard.setComposingActive(false);
+if (pinyinLabel != null) pinyinLabel.setVisibility(View.GONE);
 if (panel == PANEL_CANDIDATES) showPanel(PANEL_NONE);
 refreshCandidateBar();
 }
@@ -840,17 +924,27 @@ refreshCandidateBar();
 private void refreshCandidates() {
 if (composing.length() == 0) {
 if (!associationMode) candidates = Collections.emptyList();
+t9SyllableFilter = null;
+t9Confirmed.clear();
+if (keyboard != null) {
+keyboard.setT9SideOptions(null);
+keyboard.setComposingActive(false);
+}
 refreshCandidateBar();
 return;
 }
 associationMode = false;
 KeyboardView.Mode mode = keyboard.getMode();
-int limit = Prefs.candidateLimit(this);
+int limit = Math.max(Prefs.candidateLimit(this), 200);
 String input = composing.toString();
 if (mode == KeyboardView.Mode.T9) {
-candidates = dict.queryT9(input, limit);
+candidates = t9SyllableFilter != null
+? dict.queryT9PinyinPrefix(input, t9SyllableFilter, limit)
+: dict.queryT9(input, limit);
 } else if (mode == KeyboardView.Mode.EN_T9) {
-candidates = englishPredictOn()
+// 英文9键没有预测就只能出数字，所以不受「英文联想」开关影响；
+// 密码/邮箱等字段仍不预测
+candidates =!noPredictField
 ? english.queryT9(input, limit)
 : Collections.<Dict.Candidate>emptyList();
 } else if (mode == KeyboardView.Mode.EN) {
@@ -884,8 +978,104 @@ withRaw.add(new Dict.Candidate(input, input.length(), -10));
 candidates = withRaw;
 }
 }
+// 简体模式下词库里的繁体词条转成简体并去重；繁体模式反之。
+// （如九宫格 6426 曾出现 麵/鳥/綿 等繁体候选）
+if (mode == KeyboardView.Mode.ZH || mode == KeyboardView.Mode.T9) {
+boolean traditional = Prefs.bool(this, Prefs.KEY_TRADITIONAL, false);
+List<Dict.Candidate> normalized = new ArrayList<>();
+java.util.HashSet<String> seenWords = new java.util.HashSet<>();
+for (Dict.Candidate c: candidates) {
+String w = traditional? trad.convert(c.word)
+: trad.convertToSimplified(c.word);
+String commit = traditional? trad.convert(c.commit)
+: trad.convertToSimplified(c.commit);
+if (seenWords.add(w)) {
+normalized.add(new Dict.Candidate(w, commit, c.consumed, c.score));
+}
+}
+candidates = normalized;
+}
+// 九宫格/英文9键：未选定前不把候选词填入输入框，
+ // 拼音显示在候选栏上方（讯飞式）
+if ((mode == KeyboardView.Mode.T9 || mode == KeyboardView.Mode.EN_T9)
+&& composing.length() > 0) {
+InputConnection ic = getCurrentInputConnection();
+if (ic != null) {
+ic.setComposingText("", 1);
+}
+}
+if (mode == KeyboardView.Mode.T9) {
+int used = 0;
+for (String syl : t9Confirmed) used += Dict.toT9(syl).length();
+String rest = used < input.length() ? input.substring(used) : "";
+keyboard.setT9SideOptions(rest.isEmpty()
+? dict.t9Syllables(input) : dict.t9Syllables(rest));
+}
+if (pinyinLabel != null) {
+if (mode == KeyboardView.Mode.T9 && composing.length() > 0) {
+StringBuilder py = new StringBuilder();
+for (String syl : t9Confirmed) {
+if (py.length() > 0) py.append('\'');
+py.append(syl);
+}
+int usedPy = 0;
+for (String syl : t9Confirmed) usedPy += Dict.toT9(syl).length();
+String restPy = "";
+if (!candidates.isEmpty()) {
+String wp = dict.pinyinOf(candidates.get(0).word);
+if (!wp.isEmpty()) restPy = wp;
+}
+if (restPy.isEmpty() && usedPy < composing.length()) {
+restPy = dict.t9PinyinDisplay(composing.substring(usedPy));
+}
+if (restPy.length() > 0) {
+if (py.length() > 0) py.append('\'');
+py.append(restPy);
+}
+String pyText = py.toString();
+pinyinLabel.setText(pyText.matches("[0-9']+") ? "" : pyText);
+pinyinLabel.setVisibility(View.VISIBLE);
+} else {
+pinyinLabel.setVisibility(View.GONE);
+}
+}
+keyboard.setComposingActive(composing.length() > 0);
 refreshCandidateBar();
 if (panel == PANEL_CANDIDATES) fillPanel();
+}
+
+/**
+* 分词：confirm the first syllable of the nine-grid input and keep
+* the remaining digits composing (ni'hao -> 你 + hao).
+*/
+private void segmentT9Composing(InputConnection ic) {
+if (keyboard.getMode() != KeyboardView.Mode.T9
+|| composing.length() < 3) return;
+String digits = composing.toString();
+String syllable = t9SyllableFilter;
+if (syllable == null) {
+List<String> options = dict.t9Syllables(digits);
+for (String o: options) {
+if (o.length() >= 2) { syllable = o; break; }
+}
+}
+if (syllable == null) return;
+int segLen = Dict.toT9(syllable).length();
+if (segLen <= 0 || segLen >= digits.length()) return;
+List<Dict.Candidate> first = dict.queryT9Syllable(
+digits.substring(0, segLen), syllable, 1);
+if (first.isEmpty()) return;
+String text = first.get(0).word;
+if (Prefs.bool(this, Prefs.KEY_TRADITIONAL, false)) {
+text = trad.convert(text);
+} else {
+text = trad.convertToSimplified(text);
+}
+ic.commitText(text, 1);
+saveBoost(first.get(0).word);
+composing.delete(0, segLen);
+t9SyllableFilter = null;
+refreshCandidates();
 }
 
 private List<Dict.Candidate> englishCandidates(String input, int limit) {
@@ -925,7 +1115,9 @@ b.setTextColor(index == 0 && composing.length() > 0
 ? Prefs.accentColor(this)
 : (dark? 0xFFFFFFFF: 0xFF111111));
 float density = getResources().getDisplayMetrics().density;
-b.setPadding((int) (6 * density), 0, (int) (6 * density), 0);
+// 候选间隔 2 个字符宽：每个词左右各留 1 个字宽
+int pad = 20;
+b.setPadding((int) (pad * density), 0, (int) (pad * density), 0);
 b.setMinWidth(0);
 b.setMinimumWidth(0);
 b.setMinHeight(0);
@@ -953,15 +1145,19 @@ return b;
 
 private void refreshCandidateBar() {
 if (candidateRow == null || keyboard == null) return;
+if (composing.length() == 0 && pinyinLabel != null) {
+pinyinLabel.setVisibility(View.GONE);
+}
 boolean dark = Prefs.dark(this);
-expandButton.setVisibility(candidates.size() > 5
+expandButton.setVisibility(candidates.size() > 3
 ? View.VISIBLE: View.INVISIBLE);
 expandUp = panel != PANEL_CANDIDATES;
 expandButton.invalidate();
 candidateRow.removeAllViews();
 
 if (Prefs.bool(this, Prefs.KEY_SHOW_PINYIN, false)
-&& composing.length() > 0) {
+&& composing.length() > 0
+&& keyboard.getMode() == KeyboardView.Mode.ZH) {
 TextView label = new TextView(this);
 label.setText(composing.toString());
 label.setTextSize(14);
@@ -972,6 +1168,13 @@ candidateRow.addView(label);
 }
 
 if (candidates.isEmpty() && composing.length() == 0) {
+int screenW = getResources().getDisplayMetrics().widthPixels;
+float d = getResources().getDisplayMetrics().density;
+candidateRow.setMinimumWidth(screenW - (int) (84 * d));
+} else {
+candidateRow.setMinimumWidth(0);
+}
+if (candidates.isEmpty() && composing.length() == 0) {
 // icon toolbar above the keyboard （图标展示功能）
 candidateRow.addView(iconButton(ICON_KEYBOARD, "键盘选择", dark,
 v -> togglePanel(PANEL_KEYBOARDS)));
@@ -981,13 +1184,7 @@ candidateRow.addView(iconButton(ICON_PHRASE, "常用语", dark,
 v -> togglePanel(PANEL_PHRASES)));
 candidateRow.addView(iconButton(ICON_EDIT, "编辑", dark,
 v -> togglePanel(PANEL_EDIT)));
-boolean traditional = Prefs.bool(this, Prefs.KEY_TRADITIONAL, false);
-candidateRow.addView(iconButton(ICON_TRAD,
-traditional? "繁体输出（点按切简体）": "简体输出（点按切繁体）", dark, v -> {
-Prefs.get(this).edit()
-.putBoolean(Prefs.KEY_TRADITIONAL,!traditional).apply();
-refreshCandidateBar();
-}));
+
 } else {
 if (associationMode) {
 TextView label = new TextView(this);
@@ -1029,7 +1226,7 @@ drawToolIcon(canvas, icon, getWidth() / 2f, getHeight() / 2f,
 }
 };
 v.setLayoutParams(new LinearLayout.LayoutParams(
-(int) (52 * density), ViewGroup.LayoutParams.MATCH_PARENT));
+0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 v.setContentDescription(description);
 v.setOnClickListener(l);
 return v;
@@ -1107,12 +1304,32 @@ canvas.drawLine(cx + r * 0.95f, cy, cx + r * 0.6f, cy + r * 0.35f, paint);
 break;
 }
 case ICON_TRAD: {
+// 简/繁 both shown, current one enlarged (like 中/英 key),
+// so the state is unambiguous
+boolean tradActive = "繁".equals(tradChar);
+String[] parts = {"简", "/", "繁"};
+float[] sizes = {tradActive? 13f: 19f, 13f, tradActive? 19f: 13f};
 paint.setStyle(Paint.Style.FILL);
-paint.setTextAlign(Paint.Align.CENTER);
+paint.setTextAlign(Paint.Align.LEFT);
+float total = 0;
+float[] widths = new float[3];
+for (int i = 0; i < 3; i++) {
+paint.setTextSize(sizes[i] * density);
+paint.setFakeBoldText(sizes[i] > 15f);
+widths[i] = paint.measureText(parts[i]);
+total += widths[i];
+}
 paint.setTextSize(19 * density);
 Paint.FontMetrics fm = paint.getFontMetrics();
-canvas.drawText(tradChar == null? "简": tradChar, cx,
-cy - (fm.ascent + fm.descent) / 2f, paint);
+float ty = cy - (fm.ascent + fm.descent) / 2f;
+float x = cx - total / 2f;
+for (int i = 0; i < 3; i++) {
+paint.setTextSize(sizes[i] * density);
+paint.setFakeBoldText(sizes[i] > 15f);
+canvas.drawText(parts[i], x, ty, paint);
+x += widths[i];
+}
+paint.setFakeBoldText(false);
 break;
 }
 case ICON_CHEVRON_UP:
@@ -1129,7 +1346,7 @@ break;
 /** 键盘选择 panel: grid of keyboard cards, current one highlighted. */
 private void fillKeyboardsPanel(boolean dark) {
 String[][] cards = {
-{"拼音26键", "拼", "26", "MODE_ZH"},
+{"拼音26键", "拼", "26", "MODE_ZH26"},
 {"拼音9键", "拼", "9", "MODE_T9"},
 {"英文26键", "EN", "26", "MODE_EN"},
 {"英文9键", "EN", "9", "MODE_EN_T9"},
@@ -1144,7 +1361,7 @@ case EN: currentCode = "MODE_EN"; break;
 case EN_T9: currentCode = "MODE_EN_T9"; break;
 case NUM: currentCode = "MODE_NUM"; break;
 case SYM: currentCode = "MODE_SYM"; break;
-default: currentCode = "MODE_ZH"; break;
+default: currentCode = "MODE_ZH26"; break;
 }
 float density = getResources().getDisplayMetrics().density;
 for (int start = 0; start < cards.length; start += 3) {
@@ -1226,8 +1443,19 @@ showPanel(panel == which? PANEL_NONE: which);
 private void showPanel(int which) {
 panel = which;
 if (panelScroll == null) return;
+float density = getResources().getDisplayMetrics().density;
+if (which != PANEL_NONE) {
+// 面板占键盘位置、与键盘同高，总高度不变，不溢出到应用
+int kh = (int) (256 * density);
+panelScroll.setLayoutParams(new LinearLayout.LayoutParams(
+ViewGroup.LayoutParams.MATCH_PARENT, kh));
+if (keyboard != null) keyboard.setVisibility(View.GONE);
+} else {
+if (keyboard != null) keyboard.setVisibility(View.VISIBLE);
+}
 if (which == PANEL_NONE) {
 panelScroll.setVisibility(View.GONE);
+candidatePage = 0;
 } else {
 if (which == PANEL_CLIPBOARD &&!passwordField
 && Prefs.bool(this, Prefs.KEY_CLIPBOARD_RECORD, true)) {
@@ -1310,17 +1538,85 @@ break;
 }
 
 private void fillCandidatesPanel(boolean dark) {
-int perRow = 5;
-for (int start = 0; start < candidates.size(); start += perRow) {
-LinearLayout row = panelRow();
-for (int i = start; i < Math.min(start + perRow, candidates.size()); i++) {
-Button b = candidateButton(candidates.get(i), i, dark);
-b.setLayoutParams(new LinearLayout.LayoutParams(
+// 极简版分列方式：按字数流式排布（1 字 5 列、4 字 2 列），
+// 右侧栏上/下翻页 + 蓝色返回，面板占键盘位置同高。
+float density = getResources().getDisplayMetrics().density;
+java.util.List<java.util.List<Integer>> rows =
+new java.util.ArrayList<>();
+java.util.List<Integer> row = new java.util.ArrayList<>();
+double used = 0;
+for (int i = 0; i < candidates.size(); i++) {
+int len = displayWord(candidates.get(i)).length();
+double w = len <= 1? 0.20: len == 2? 0.25: len == 3? 0.40
+: len == 4? 0.50: len == 5? 0.62: len == 6? 0.75: 0.90;
+if (used + w > 1.001 &&!row.isEmpty()) {
+rows.add(row);
+row = new java.util.ArrayList<>();
+used = 0;
+}
+row.add(i);
+used += w;
+}
+if (!row.isEmpty()) rows.add(row);
+
+int panelH = panelScroll != null? panelScroll.getHeight(): 0;
+int rowsPerPage = panelH > 0
+? Math.max(2, panelH / (int) (54 * density)): 4;
+int pages = Math.max(1, (rows.size() + rowsPerPage - 1) / rowsPerPage);
+if (candidatePage >= pages) candidatePage = pages - 1;
+if (candidatePage < 0) candidatePage = 0;
+
+LinearLayout container = new LinearLayout(this);
+container.setOrientation(LinearLayout.HORIZONTAL);
+
+LinearLayout flow = new LinearLayout(this);
+flow.setOrientation(LinearLayout.VERTICAL);
+int from = candidatePage * rowsPerPage;
+int to = Math.min(rows.size(), from + rowsPerPage);
+for (int r = from; r < to; r++) {
+LinearLayout rowView = panelRow();
+for (int idx: rows.get(r)) {
+int len = displayWord(candidates.get(idx)).length();
+float w = len <= 1? 0.20f: len == 2? 0.25f: len == 3? 0.40f
+: len == 4? 0.50f: len == 5? 0.62f: len == 6? 0.75f: 0.90f;
+Button b = candidateButton(candidates.get(idx), idx, dark);
+b.setTextSize(19);
+b.setBackgroundColor(dark? 0xFF2C2C2E: 0xFFFFFFFF);
+b.setPadding((int) (4 * density), 0, (int) (4 * density), 0);
+LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+0, (int) (48 * density), w);
+lp.setMargins((int) (3 * density), (int) (3 * density),
+(int) (3 * density), (int) (3 * density));
+b.setLayoutParams(lp);
+rowView.addView(b);
+}
+flow.addView(rowView);
+}
+container.addView(flow, new LinearLayout.LayoutParams(
 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-row.addView(b);
+
+LinearLayout side = new LinearLayout(this);
+side.setOrientation(LinearLayout.VERTICAL);
+Button up = panelButton("∧", dark, 18, v -> {
+if (candidatePage > 0) { candidatePage--; fillPanel(); }
+});
+up.setAlpha(candidatePage > 0? 1f: 0.35f);
+Button down = panelButton("∨", dark, 18, v -> {
+candidatePage++;
+fillPanel();
+});
+down.setAlpha(candidatePage < pages - 1? 1f: 0.35f);
+Button back = panelButton("返回", dark, 15,
+v -> showPanel(PANEL_NONE));
+back.setBackgroundColor(0xFF2F6FDE);
+back.setTextColor(0xFFFFFFFF);
+for (Button b: new Button[]{up, down, back}) {
+b.setLayoutParams(new LinearLayout.LayoutParams(
+(int) (56 * density), (int) (52 * density)));
+side.addView(b);
 }
-panelInner.addView(row);
-}
+container.addView(side);
+panelInner.addView(container);
 }
 
 private void fillClipboardPanel(boolean dark) {
@@ -1372,22 +1668,32 @@ private void fillPhrasesPanel(boolean dark) {
 List<String> all = new ArrayList<>();
 all.addAll(customPhrases());
 Collections.addAll(all, BUILTIN_PHRASES);
+// 自适应排满：按短语长度打包一行，按钮按长度比例撑满整行
 LinearLayout row = panelRow();
-int inRow = 0;
+int rowChars = 0;
 for (String phrase: all) {
-row.addView(panelButton(phrase, dark, 15, v -> {
-commitComposingRaw();
-InputConnection ic = getCurrentInputConnection();
-if (ic!= null) ic.commitText(phrase, 1);
-showPanel(PANEL_NONE);
-}));
-if (++inRow >= 3) {
+int w = Math.max(2, phrase.length());
+if (rowChars > 0 && rowChars + w > 16) {
 panelInner.addView(row);
 row = panelRow();
-inRow = 0;
+rowChars = 0;
 }
+Button b = panelButton(phrase, dark, 15, v -> {
+commitComposingRaw();
+InputConnection ic = getCurrentInputConnection();
+if (ic != null) ic.commitText(phrase, 1);
+showPanel(PANEL_NONE);
+});
+float d = getResources().getDisplayMetrics().density;
+LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+0, ViewGroup.LayoutParams.WRAP_CONTENT, w);
+lp.setMargins((int) (3 * d), (int) (3 * d),
+(int) (3 * d), (int) (3 * d));
+b.setLayoutParams(lp);
+row.addView(b);
+rowChars += w;
 }
-if (inRow > 0) panelInner.addView(row);
+if (rowChars > 0) panelInner.addView(row);
 panelInner.addView(panelNote(
 "自定义短语可在应用设置中添加。", dark));
 }
@@ -1571,18 +1877,16 @@ super(ctx);
 
 @Override
 protected void onMeasure(int widthSpec, int heightSpec) {
-View content = getChildAt(0);
-int contentHeightSpec = MeasureSpec.getMode(heightSpec)
-== MeasureSpec.UNSPECIFIED
-? MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
-: MeasureSpec.makeMeasureSpec(
-MeasureSpec.getSize(heightSpec),
-MeasureSpec.AT_MOST);
-content.measure(widthSpec, contentHeightSpec);
-int w = content.getMeasuredWidth();
-int h = content.getMeasuredHeight();
-if (getChildCount() > 1) {
-getChildAt(1).measure(
+int w = MeasureSpec.getSize(widthSpec);
+int h = MeasureSpec.getSize(heightSpec);
+getChildAt(0).measure(
+MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
+MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
+View content = getChildAt(1);
+content.measure(widthSpec,
+MeasureSpec.makeMeasureSpec(h, MeasureSpec.AT_MOST));
+if (getChildCount() > 2) {
+getChildAt(2).measure(
 MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
 MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
 }
@@ -1591,31 +1895,15 @@ setMeasuredDimension(w, h);
 
 @Override
 protected void onLayout(boolean changed, int l, int t, int r, int b) {
-for (int i = 0; i < getChildCount(); i++) {
-getChildAt(i).layout(0, 0, r - l, b - t);
+int w = r - l;
+int h = b - t;
+getChildAt(0).layout(0, 0, w, h);
+View content = getChildAt(1);
+int ch = content.getMeasuredHeight();
+content.layout(0, h - ch, w, h);
+if (getChildCount() > 2) {
+getChildAt(2).layout(0, 0, w, h);
 }
-}
-}
-
-// ---- feedback ----
-
-private void feedback() {
-if (Prefs.bool(this, Prefs.KEY_SOUND, false)) {
-AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
-if (am!= null) {
-am.playSoundEffect(AudioManager.FX_KEYPRESS_STANDARD);
-}
-}
-if (!Prefs.vibrate(this)) return;
-Vibrator v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
-if (v == null) return;
-int strength = Prefs.integer(this, Prefs.KEY_VIBRATE_STRENGTH, 1);
-long ms = strength == 0? 8: strength == 2? 30: 15;
-int amplitude = strength == 0? 80: strength == 2? 255: 160;
-if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-v.vibrate(VibrationEffect.createOneShot(ms, amplitude));
-} else {
-v.vibrate(ms);
 }
 }
 }

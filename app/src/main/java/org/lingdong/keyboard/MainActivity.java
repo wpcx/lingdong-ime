@@ -46,9 +46,27 @@ public final class MainActivity extends Activity {
         root.setPadding(pad, pad, pad, pad);
         scroll.addView(root);
 
+        // 返回/退出：全面屏手势之外，设置页顶部给明确的返回按钮
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        Button back = new Button(this);
+        back.setText("‹ 返回");
+        back.setTextSize(17);
+        back.setAllCaps(false);
+        back.setBackgroundColor(0x00000000);
+        back.setPadding(0, 0, (int) (16 * density), 0);
+        back.setMinWidth(0);
+        back.setMinimumWidth(0);
+        back.setOnClickListener(v -> finish());
+        header.addView(back);
+        TextView headerTitle = title("灵动输入法设置");
+        header.addView(headerTitle);
+        root.addView(header);
+
         root.addView(title("灵动输入法"));
         root.addView(body("适合小屏手机、功能完善、完全离线的中文输入法：26 键与九宫格、双拼、"
-                + "模糊音、联想词、繁简转换、英文联想、剪贴板、常用语和编辑面板。\n"
+                + "模糊音、繁简转换、英文联想、剪贴板、常用语和编辑面板。\n"
                 + "不联网、无账号、无广告、无弹窗、无任何可点击链接，"
                 + "输入内容、剪贴板记录和学习数据只保存在本机。"));
 
@@ -82,8 +100,6 @@ public final class MainActivity extends Activity {
         root.addView(switchRow("模糊音：r ↔ l", Prefs.KEY_FUZZY_RL, false));
         root.addView(switchRow("模糊音：前后鼻音 an/ang、en/eng、in/ing",
                 Prefs.KEY_FUZZY_NASAL, false));
-        root.addView(switchRow("联想词（选词后给出后续词）",
-                Prefs.KEY_ASSOCIATION, true));
         root.addView(switchRow("繁体输出（候选栏「简/繁」也可切换）",
                 Prefs.KEY_TRADITIONAL, false));
         root.addView(switchRow("候选栏显示拼音", Prefs.KEY_SHOW_PINYIN, false));
@@ -253,7 +269,7 @@ public final class MainActivity extends Activity {
                         + "选词后拼音自动清空，候选栏默认不显示拼音。"));
 
         root.addView(title("关于"));
-        root.addView(body("版本 1.1.6\n"
+        root.addView(body("版本 1.1.7\n"
                 + "本应用不申请联网权限，词库打包在应用内，输入内容只保存在本机。\n"
                 + "中文词库来自开源项目雾凇拼音（rime-ice）的基础词库与通用规范汉字表，"
                 + "按 GNU 通用公共许可证第 3 版（GPL-3.0）使用。\n"
@@ -401,7 +417,12 @@ public final class MainActivity extends Activity {
             b.setLayoutParams(new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             b.setOnClickListener(v -> {
-                sp.edit().putInt(key, value).apply();
+                android.content.SharedPreferences.Editor e =
+                        sp.edit().putInt(key, value);
+                if (key.equals(Prefs.KEY_LAYOUT) && value <= 1) {
+                    e.putInt(Prefs.KEY_ZH_LAYOUT, value);
+                }
+                e.apply();
                 markSelected(buttons, index);
             });
             buttons[i] = b;

@@ -16,6 +16,7 @@ public final class Prefs {
     // v2 key: default changed to 15, old stored value must not win
     public static final String KEY_CANDIDATES = "candidates_v2";
     public static final String KEY_LAYOUT = "layout"; // 0 = 26-key, 1 = T9 nine-grid
+    public static final String KEY_ZH_LAYOUT = "zh_layout"; // 0 = 拼音26键, 1 = 拼音9键
     public static final String KEY_SHUANGPIN = "shuangpin"; // 0 off, 1 Xiaohe, 2 Ziranma
     public static final String KEY_FUZZY_ZCS = "fuzzy_zcs"; // zh/ch/sh <-> z/c/s
     public static final String KEY_FUZZY_NL = "fuzzy_nl";
