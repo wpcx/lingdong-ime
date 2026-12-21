@@ -48,7 +48,8 @@
 - 常用短语 + 自定义短语
 - 编辑面板：光标移动、选字、全选、复制、剪切、粘贴、撤销/重做
 - 滑动空格键移动光标；删除键左滑删词、长按连删
-- 字母键长按输入数字/符号（键面右上角有提示）
+- 字母键长按弹出选择气泡：小写 / 大写（默认）/ 数字符号，左右滑动选择、松开上屏（键面右上角有符号提示）
+- 中/英键随当前语言放大对应字（中文时「中」大、英文时「英」大）
 - 数字键盘带运算符号；符号面板三页（标点/符号/希腊字母与图形）
 
 外观与键盘：
@@ -90,7 +91,7 @@ emoji 面板。
     export ANDROID_HOME=/path/to/android-sdk
     KEYSTORE_PASS=你的签名密码 bash build.sh
 
-产物：`lingdong-ime-v1.1.1.apk`。包名 `org.lingdong.keyboard`，
+产物：`lingdong-ime-v1.2.apk`。包名 `org.lingdong.keyboard`，
 minSdk 26（Android 8.0），targetSdk 35。签名密钥 `keystore.jks`
 首次构建时本地生成，请妥善保管且不要提交到仓库；
 升级安装需用同一密钥。

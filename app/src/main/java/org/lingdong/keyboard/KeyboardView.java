@@ -115,6 +115,10 @@ private boolean longPressEnabled = true;
 private float downX;
 private float lastSwipeX;
 private boolean longFired = false;
+// long-press selection bubble: [lowercase, UPPERCASE, symbol]
+private String[] longOptions;
+private int longSelected = 1;
+private boolean longActive = false;
 private boolean swipeFired = false;
 private Runnable longTask;
 private PreviewOverlay previewOverlay;
@@ -688,6 +692,10 @@ drawEnterIcon(canvas, cx, cy, 30f * density * scale);
 iconOverride = 0;
 return;
 }
+if ("中/英".equals(k.label)) {
+drawZhEnLabel(canvas, k, cx, cy, scale);
+return;
+}
 paint.setStyle(Paint.Style.FILL);
 paint.setColor(k == pressed && scale == 1f? 0xFFFFFFFF: textColor());
 paint.setTextAlign(Paint.Align.CENTER);
@@ -807,6 +815,46 @@ canvas.drawPath(p, paint);
 }
 
 /**
+* 中/英 key: the current language's character is drawn larger
+* and bold （中文输入时「中」放大，英文输入时「英」放大）.
+*/
+private void drawZhEnLabel(Canvas canvas, Key k, float cx, float cy,
+float scale) {
+float density = getResources().getDisplayMetrics().density;
+boolean zhActive = mode == Mode.ZH || mode == Mode.T9;
+int color = k == pressed && scale == 1f ? 0xFFFFFFFF : textColor();
+String[] parts = {"中", "/", "英"};
+float[] sizes = {
+(zhActive ? 22f : 14f) * scale,
+14f * scale,
+(zhActive ? 14f : 22f) * scale,
+};
+paint.setStyle(Paint.Style.FILL);
+paint.setTextAlign(Paint.Align.LEFT);
+float total = 0;
+float[] widths = new float[3];
+for (int i = 0; i < 3; i++) {
+paint.setTextSize(sizes[i] * density);
+paint.setFakeBoldText(i != 1 && sizes[i] > 20f * scale);
+widths[i] = paint.measureText(parts[i]);
+total += widths[i];
+}
+paint.setTextSize(22f * scale * density);
+Paint.FontMetrics fm = paint.getFontMetrics();
+float ty = cy - (fm.ascent + fm.descent) / 2f;
+float x = cx - total / 2f;
+for (int i = 0; i < 3; i++) {
+paint.setTextSize(sizes[i] * density);
+paint.setFakeBoldText(i != 1 && sizes[i] > 20f * scale);
+paint.setColor(color);
+canvas.drawText(parts[i], x, ty, paint);
+x += widths[i];
+}
+paint.setFakeBoldText(false);
+paint.setTextAlign(Paint.Align.CENTER);
+}
+
+/**
 * Enlarged preview bubble drawn directly above the pressed key.
 * Height 52dp + 4dp gap fits in the 54dp candidate bar, so even
 * first-row bubbles stay inside the IME window.
@@ -817,7 +865,9 @@ float bubbleH = 52f * density;
 float gap = 4f * density;
 
 float contentW;
-if ("SHIFT".equals(k.code)
+if (longActive && k == pressed && longOptions != null) {
+contentW = 3 * 52f * density;
+} else if ("SHIFT".equals(k.code)
 || ("ENTER".equals(k.code) && !k.textLabel)) {
 contentW = 44f * density;
 } else {
@@ -852,8 +902,32 @@ canvas.drawRoundRect(rect, 12f * density, 12f * density, paint);
 // enlarged content (scale ~1.45 of normal key content)
 float bcx = left + bubbleW / 2f;
 float bcy = top + bubbleH / 2f;
-if ("SHIFT".equals(k.code)) {
+if (longActive && k == pressed && longOptions != null) {
+// selection segments: slide finger, release to input
+float segW = bubbleW / 3f;
+for (int i = 0; i < 3; i++) {
+float segCx = left + segW * i + segW / 2f;
+if (i == longSelected) {
+RectF sel = new RectF(left + segW * i + 4f * density,
+top + 4f * density,
+left + segW * (i + 1) - 4f * density,
+top + bubbleH - 4f * density);
+paint.setStyle(Paint.Style.FILL);
+paint.setColor(accentColor);
+canvas.drawRoundRect(sel, 10f * density, 10f * density, paint);
+}
+paint.setStyle(Paint.Style.FILL);
+paint.setColor(i == longSelected ? 0xFFFFFFFF : textColor());
+paint.setTextAlign(Paint.Align.CENTER);
+paint.setTextSize(30f * density);
+Paint.FontMetrics fm = paint.getFontMetrics();
+canvas.drawText(longOptions[i], segCx,
+bcy - (fm.ascent + fm.descent) / 2f, paint);
+}
+} else if ("SHIFT".equals(k.code)) {
 drawShiftIcon(canvas, bcx, bcy, 36f * density);
+} else if ("中/英".equals(k.label)) {
+drawZhEnLabel(canvas, k, bcx, bcy, 1.3f);
 } else if ("ENTER".equals(k.code) && !k.textLabel) {
 drawEnterIcon(canvas, bcx, bcy, 42f * density);
 } else {
@@ -894,6 +968,8 @@ int idx = e.getActionIndex();
 pressed = keyAt(e.getX(idx), e.getY(idx));
 downX = e.getX(idx);
 lastSwipeX = downX;
+longActive = false;
+longOptions = null;
 longFired = false;
 swipeFired = false;
 invalidate(); // pressed highlight + preview bubble
@@ -901,6 +977,16 @@ schedulePressActions();
 return true;
 }
 case MotionEvent.ACTION_MOVE: {
+if (longActive && longOptions != null) {
+float seg = 44f * density;
+int sel = 1 + Math.round((e.getX() - downX) / seg);
+sel = Math.max(0, Math.min(2, sel));
+if (sel != longSelected) {
+longSelected = sel;
+invalidate();
+}
+return true;
+}
 if (pressed != null && "SPACE".equals(pressed.code)) {
 // slide on the space bar to move the cursor
 float step = 24f * density;
@@ -944,6 +1030,18 @@ case MotionEvent.ACTION_UP:
 case MotionEvent.ACTION_POINTER_UP: {
 stopRepeat();
 stopLongPress();
+if (longActive && longOptions != null) {
+String chosen = longOptions[longSelected];
+longActive = false;
+longOptions = null;
+pressed = null;
+longFired = false;
+swipeFired = false;
+invalidate();
+if (listener != null) listener.onKey("LONGCHAR:" + chosen);
+performClick();
+return true;
+}
 Key k = keyAt(e.getX(), e.getY());
 Key target = (k != null && k == pressed)? k: pressed;
 pressed = null;
@@ -961,6 +1059,8 @@ return true;
 case MotionEvent.ACTION_CANCEL: {
 stopRepeat();
 stopLongPress();
+longActive = false;
+longOptions = null;
 pressed = null;
 invalidate();
 return true;
@@ -980,11 +1080,26 @@ final Key target = pressed;
 longTask = new Runnable() {
 @Override
 public void run() {
-if (pressed == target && listener != null) {
+if (pressed != target) return;
 longFired = true;
+if ((mode == Mode.ZH || mode == Mode.EN)
+&& target.code.startsWith("CHAR:")
+&& target.code.length() == 6
+&& Character.isLetter(target.code.charAt(5))) {
+// 气泡中增加大小写选择：小写 / 大写（默认）/ 符号，
+// 左右滑动选择，松开上屏
+String lower = target.code.substring(5).toLowerCase();
+longOptions = new String[]{
+lower,
+lower.toUpperCase(),
+target.longCode.substring(9),
+};
+longSelected = 1;
+longActive = true;
+} else if (listener != null) {
 listener.onKey(target.longCode);
-invalidate();
 }
+invalidate();
 }
 };
 handler.postDelayed(longTask, 450);
