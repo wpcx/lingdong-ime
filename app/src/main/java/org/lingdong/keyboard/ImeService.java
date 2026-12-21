@@ -3,6 +3,8 @@ package org.lingdong.keyboard;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.content.SharedPreferences;
 import android.inputmethodservice.InputMethodService;
 import android.media.AudioManager;
@@ -293,18 +295,32 @@ public final class ImeService extends InputMethodService
         });
         bar.addView(expandButton);
 
-        Button hideButton = new Button(this);
-        hideButton.setText("∨");
-        hideButton.setTextSize(18);
-        hideButton.setMinWidth(0);
-        hideButton.setMinimumWidth(0);
-        hideButton.setMinHeight(0);
-        hideButton.setMinimumHeight(0);
-        hideButton.setPadding((int) (10 * density), 0,
-                (int) (10 * density), 0);
-        hideButton.setBackgroundColor(0x00000000);
-        hideButton.setTextColor(dark ? 0xFFFFFFFF : 0xFF111111);
-        hideButton.setContentDescription("收起键盘");
+        // Always-visible hide button at the right end of the bar:
+        // a small downward chevron (self-drawn, so it never depends
+        // on a font glyph), as Bbb asked. Tapping it commits any
+        // composing text, then slides the keyboard away.
+        final boolean hideDark = dark;
+        View hideButton = new View(this) {
+            @Override
+            protected void onDraw(Canvas canvas) {
+                super.onDraw(canvas);
+                Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                paint.setColor(hideDark ? 0xFFFFFFFF : 0xFF111111);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(2.5f * density);
+                paint.setStrokeCap(Paint.Cap.ROUND);
+                paint.setStrokeJoin(Paint.Join.ROUND);
+                float cx = getWidth() / 2f;
+                float cy = getHeight() / 2f;
+                float w = 8 * density;
+                float h = 5 * density;
+                canvas.drawLine(cx - w, cy - h, cx, cy + h, paint);
+                canvas.drawLine(cx, cy + h, cx + w, cy - h, paint);
+            }
+        };
+        hideButton.setLayoutParams(new LinearLayout.LayoutParams(
+                (int) (44 * density), ViewGroup.LayoutParams.MATCH_PARENT));
+        hideButton.setContentDescription("隐藏键盘");
         hideButton.setOnClickListener(v -> hideKeyboard());
         bar.addView(hideButton);
         root.addView(bar);
