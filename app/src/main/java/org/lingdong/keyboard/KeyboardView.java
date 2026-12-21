@@ -49,6 +49,8 @@ final String code;
 float x, y, w, h;
 boolean accent;
 boolean textLabel;
+boolean noBackground; // side punctuation column segment
+boolean t9Letters;    // nine-grid letter key, larger label
 String sublabel;   // small hint: T9 letters or long-press character
 String longCode;   // code fired on long press, or null
 
@@ -68,6 +70,16 @@ textLabel = true;
 return this;
 }
 
+Key noBackground() {
+noBackground = true;
+return this;
+}
+
+Key t9Letters() {
+t9Letters = true;
+return this;
+}
+
 Key sub(String sublabel) {
 this.sublabel = sublabel;
 return this;
@@ -83,6 +95,9 @@ return this;
 private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 private final List<List<Key>> rows = new ArrayList<>();
 private final List<Key> allKeys = new ArrayList<>();
+// nine-grid left punctuation column (one tall key, five segments)
+private final List<Key> sideKeys = new ArrayList<>();
+private String enterLabel = "换行";
 private Mode mode = Mode.ZH;
 private Mode returnMode = Mode.ZH;
 private boolean caps = false;
@@ -251,6 +266,15 @@ public Mode getReturnMode() {
 return returnMode;
 }
 
+/** Nine-grid enter key label follows the editor action (搜索/发送/…). */
+public void setEnterLabel(String label) {
+enterLabel = (label == null || label.isEmpty()) ? "换行" : label;
+if (mode == Mode.T9) {
+buildRows();
+invalidate();
+}
+}
+
 /** Returns true if the key was a mode/shift key handled internally. */
 public boolean handleInternal(String code) {
 switch (code) {
@@ -306,6 +330,7 @@ invalidate();
 private void buildRows() {
 rows.clear();
 allKeys.clear();
+sideKeys.clear();
 switch (mode) {
 case ZH:
 addLetterRows(true);
@@ -324,6 +349,7 @@ addSymbolRows();
 break;
 }
 for (List<Key> row: rows) allKeys.addAll(row);
+allKeys.addAll(sideKeys);
 }
 
 private List<Key> rowOf(String letters) {
@@ -419,38 +445,48 @@ rows.add(row);
 }
 
 private void addT9Rows() {
-// nine-grid pinyin: digit keys carry the letters, candidates do the rest
-String[][] labels = {
-{"1", "2", "3", "⌫"},
-{"4", "5", "6", "符"},
-{"7", "8", "9", "，"},
+// Nine-grid layout modelled on iFlytek: a narrow punctuation
+// column on the left (， 。 ？ ！ …), letter keys without digits
+// (long-press a letter key for its digit), ^_^ opens phrases,
+// "ab" switches to the 26-key layout, and the enter key shows
+// the editor action (搜索 / 发送 / 完成 / 换行 …).
+String[][] side = {
+{"，", "CHAR:，"}, {"。", "CHAR:。"}, {"？", "CHAR:？"},
+{"！", "CHAR:！"}, {"…", "MODE_SYM"},
 };
-String[][] subs = {
-{"，。？！", "ABC", "DEF", null},
-{"GHI", "JKL", "MNO", null},
-{"PQRS", "TUV", "WXYZ", null},
+for (String[] seg : side) {
+sideKeys.add(new Key(seg[0], seg[1]).noBackground().textLabel());
+}
+String[][] letters = {
+{"ABC", "2"}, {"DEF", "3"}, {"GHI", "4"}, {"JKL", "5"},
+{"MNO", "6"}, {"PQRS", "7"}, {"TUV", "8"}, {"WXYZ", "9"},
 };
-String[][] codes = {
-{"CHAR:，", "T9:2", "T9:3", "DEL"},
-{"T9:4", "T9:5", "T9:6", "MODE_SYM"},
-{"T9:7", "T9:8", "T9:9", "CHAR:，"},
-};
-for (int r = 0; r < labels.length; r++) {
+int li = 0;
+for (int r = 0; r < 3; r++) {
 List<Key> row = new ArrayList<>();
-for (int c = 0; c < labels[r].length; c++) {
-Key k = new Key(labels[r][c], codes[r][c]);
-if (subs[r][c] != null) k.sub(subs[r][c]);
-if (c == 3) k.accent().textLabel();
+if (r == 0) {
+row.add(new Key("^_^", "PHRASES").t9Letters());
+}
+for (int c = 0; c < (r == 0 ? 2 : 3); c++) {
+Key k = new Key(letters[li][0], "T9:" + letters[li][1]).t9Letters();
+k.longCode = "LONGCHAR:" + letters[li][1];
 row.add(k);
+li++;
+}
+if (r == 0) {
+row.add(new Key("⌫", "DEL").accent());
+} else if (r == 1) {
+row.add(new Key("ab", "MODE_ZH").accent().textLabel());
+} else {
+row.add(new Key("123", "MODE_NUM").accent().textLabel());
 }
 rows.add(row);
 }
 List<Key> r4 = new ArrayList<>();
-r4.add(new Key("26键", "MODE_ZH").accent().textLabel());
-r4.add(new Key("中/英", "MODE_EN").accent().textLabel());
+r4.add(new Key("符", "MODE_SYM").accent().textLabel());
 r4.add(new Key("空格", "SPACE").textLabel());
-r4.add(new Key("。", "CHAR:。").textLabel());
-r4.add(new Key("ENTER", "ENTER").accent());
+r4.add(new Key("中/英", "MODE_EN").accent().textLabel());
+r4.add(new Key(enterLabel, "ENTER").accent().textLabel());
 rows.add(r4);
 }
 
@@ -506,8 +542,22 @@ for (Key k: row) totalWeight += weightOf(k);
 boolean indentRow = (mode == Mode.ZH || mode == Mode.EN)
 && r == (numberRow? 2: 1);
 if (indentRow) totalWeight += 1f;
+if (mode == Mode.T9) totalWeight += 0.62f; // side column
 float unit = (availW - gap * (row.size() - 1)) / totalWeight;
 float x = pad + offsetX;
+if (mode == Mode.T9) {
+// left punctuation column + 4 columns of keys
+float sideW = unit * 0.62f;
+float segH = (rowH * rows.size() - gap) / sideKeys.size();
+for (int i = 0; i < sideKeys.size(); i++) {
+Key sk = sideKeys.get(i);
+sk.x = x;
+sk.y = pad + i * segH;
+sk.w = sideW;
+sk.h = segH;
+}
+x += sideW + gap;
+}
 if (indentRow) x += unit * 0.5f;
 for (Key k: row) {
 k.w = unit * weightOf(k);
@@ -525,18 +575,13 @@ private float weightOf(Key k) {
 if (mode == Mode.NUM) return "SPACE".equals(k.code)? 1.6f: 1f;
 if (mode == Mode.T9) {
 switch (k.code) {
-case "SPACE":
-return 2.0f;
 case "DEL":
-case "MODE_SYM":
-return 1.1f;
-case "ENTER":
-return 1.3f;
 case "MODE_ZH":
-case "MODE_EN":
-return 1.2f;
+case "MODE_NUM":
+case "ENTER":
+return 1f;   // right-hand column
 default:
-return 1f;
+return 1.35f; // letter grid, 符, 空格, 中/英
 }
 }
 switch (k.code) {
@@ -598,11 +643,27 @@ canvas.drawRect(0, 0, stripW, getHeight(), paint);
 }
 }
 RectF rect = new RectF();
+if (mode == Mode.T9 && !sideKeys.isEmpty()) {
+// one tall rounded key behind the punctuation segments
+Key first = sideKeys.get(0);
+Key last = sideKeys.get(sideKeys.size() - 1);
+rect.set(first.x, first.y, first.x + first.w, last.y + last.h);
+paint.setStyle(Paint.Style.FILL);
+paint.setColor(keyBg);
+canvas.drawRoundRect(rect, 8f * density, 8f * density, paint);
+}
 for (Key k: allKeys) {
+if (!k.noBackground) {
 rect.set(k.x, k.y, k.x + k.w, k.y + k.h);
 paint.setStyle(Paint.Style.FILL);
 paint.setColor(k == pressed? pressedBg: (k.accent? accentBg: keyBg));
 canvas.drawRoundRect(rect, 8f * density, 8f * density, paint);
+} else if (k == pressed) {
+rect.set(k.x, k.y, k.x + k.w, k.y + k.h);
+paint.setStyle(Paint.Style.FILL);
+paint.setColor(pressedBg);
+canvas.drawRoundRect(rect, 8f * density, 8f * density, paint);
+}
 drawKeyContent(canvas, k, k.x + k.w / 2f, k.y + k.h / 2f, 1f);
 }
 // Preview bubble is drawn by PreviewOverlay (see above), not here:
@@ -621,7 +682,7 @@ drawShiftIcon(canvas, cx, cy, 26f * density * scale);
 iconOverride = 0;
 return;
 }
-if ("ENTER".equals(k.code)) {
+if ("ENTER".equals(k.code) && !k.textLabel) {
 iconOverride = iconColor(k, scale);
 drawEnterIcon(canvas, cx, cy, 30f * density * scale);
 iconOverride = 0;
@@ -630,20 +691,6 @@ return;
 paint.setStyle(Paint.Style.FILL);
 paint.setColor(k == pressed && scale == 1f? 0xFFFFFFFF: textColor());
 paint.setTextAlign(Paint.Align.CENTER);
-if (scale == 1f && k.sublabel != null && mode == Mode.T9) {
-// T9: digit above, letters below
-float density2 = getResources().getDisplayMetrics().density;
-paint.setTextSize(24f * density2);
-Paint.FontMetrics fm2 = paint.getFontMetrics();
-canvas.drawText(k.label, cx,
-cy - 6f * density2 - (fm2.ascent + fm2.descent) / 2f, paint);
-paint.setTextSize(11f * density2);
-paint.setColor(k == pressed? 0xFFFFFFFF: (dark? 0xFFAAAAAA: 0xFF777777));
-Paint.FontMetrics fm3 = paint.getFontMetrics();
-canvas.drawText(k.sublabel, cx,
-cy + 16f * density2 - (fm3.ascent + fm3.descent) / 2f, paint);
-return;
-}
 if (scale == 1f && k.sublabel != null && longPressEnabled
 && (mode == Mode.ZH || mode == Mode.EN)) {
 // long-press hint in the top-right corner
@@ -659,7 +706,7 @@ paint.setColor(k == pressed? 0xFFFFFFFF: textColor());
 // Single letters/digits/symbols: 23. All function/text labels
 // (123, 中/英, 空格, 符, bottom punctuation, 中文/ABC, 更多/返回):
 // one unified 18 so the bottom row looks consistent.
-float size = (k.textLabel? 18f: 23f) * scale;
+float size = (k.t9Letters? 21f: k.textLabel? 18f: 23f) * scale;
 paint.setTextSize(size * density);
 Paint.FontMetrics fm = paint.getFontMetrics();
 float ty = cy - (fm.ascent + fm.descent) / 2f;
@@ -770,11 +817,11 @@ float bubbleH = 52f * density;
 float gap = 4f * density;
 
 float contentW;
-if ("SHIFT".equals(k.code) || "ENTER".equals(k.code)) {
+if ("SHIFT".equals(k.code)
+|| ("ENTER".equals(k.code) && !k.textLabel)) {
 contentW = 44f * density;
 } else {
-String bubbleText = (mode == Mode.T9 && k.sublabel != null)
-? k.label + " " + k.sublabel: k.label;
+String bubbleText = k.label;
 paint.setTextSize((bubbleText.length() > 2? 22f: 34f) * density);
 contentW = paint.measureText(bubbleText) + 28f * density;
 }
@@ -807,14 +854,13 @@ float bcx = left + bubbleW / 2f;
 float bcy = top + bubbleH / 2f;
 if ("SHIFT".equals(k.code)) {
 drawShiftIcon(canvas, bcx, bcy, 36f * density);
-} else if ("ENTER".equals(k.code)) {
+} else if ("ENTER".equals(k.code) && !k.textLabel) {
 drawEnterIcon(canvas, bcx, bcy, 42f * density);
 } else {
 paint.setStyle(Paint.Style.FILL);
 paint.setColor(textColor());
 paint.setTextAlign(Paint.Align.CENTER);
-String bubbleText = (mode == Mode.T9 && k.sublabel != null)
-? k.label + " " + k.sublabel: k.label;
+String bubbleText = k.label;
 paint.setTextSize((bubbleText.length() > 2? 22f: 34f) * density);
 Paint.FontMetrics fm = paint.getFontMetrics();
 float ty = bcy - (fm.ascent + fm.descent) / 2f;
@@ -929,7 +975,7 @@ if (pressed == null) return;
 if ("DEL".equals(pressed.code)) {
 startRepeat();
 } else if (longPressEnabled && pressed.longCode != null
-&& (mode == Mode.ZH || mode == Mode.EN)) {
+&& (mode == Mode.ZH || mode == Mode.EN || mode == Mode.T9)) {
 final Key target = pressed;
 longTask = new Runnable() {
 @Override

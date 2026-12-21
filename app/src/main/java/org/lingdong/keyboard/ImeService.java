@@ -12,7 +12,9 @@ import android.os.Vibrator;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.KeyEvent;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.WindowManager;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -58,6 +60,7 @@ public final class ImeService extends InputMethodService
             "稍等一下", "我马上到", "在吗", "收到", "辛苦了", "恭喜",
             "祝你生日快乐", "晚安", "早上好", "请稍等", "没关系",
             "我先忙了，回头聊", "好的，就这么定", "麻烦你了",
+            "^_^", "(*^_^*)", "(^o^)", "T_T", "orz",
     };
 
     private final Dict dict = new Dict();
@@ -289,6 +292,21 @@ public final class ImeService extends InputMethodService
             }
         });
         bar.addView(expandButton);
+
+        Button hideButton = new Button(this);
+        hideButton.setText("∨");
+        hideButton.setTextSize(18);
+        hideButton.setMinWidth(0);
+        hideButton.setMinimumWidth(0);
+        hideButton.setMinHeight(0);
+        hideButton.setMinimumHeight(0);
+        hideButton.setPadding((int) (10 * density), 0,
+                (int) (10 * density), 0);
+        hideButton.setBackgroundColor(0x00000000);
+        hideButton.setTextColor(dark ? 0xFFFFFFFF : 0xFF111111);
+        hideButton.setContentDescription("收起键盘");
+        hideButton.setOnClickListener(v -> hideKeyboard());
+        bar.addView(hideButton);
         root.addView(bar);
 
         panelScroll = new ScrollView(this);
@@ -382,6 +400,7 @@ public final class ImeService extends InputMethodService
 
         applyPrefs();
         if (keyboard != null) {
+            keyboard.setEnterLabel(enterLabelFor(info));
             if (numericField) {
                 keyboard.setMode(KeyboardView.Mode.NUM);
             } else if (Prefs.integer(this, Prefs.KEY_LAYOUT, 0) == 1) {
@@ -393,10 +412,89 @@ public final class ImeService extends InputMethodService
         refreshCandidates();
     }
 
+    /** Nine-grid enter key label from the editor's IME action. */
+    private String enterLabelFor(EditorInfo info) {
+        if (info.actionLabel != null && info.actionLabel.length() > 0
+                && info.actionLabel.length() <= 4) {
+            return info.actionLabel.toString();
+        }
+        switch (info.imeOptions & EditorInfo.IME_MASK_ACTION) {
+            case EditorInfo.IME_ACTION_SEARCH:
+                return "搜索";
+            case EditorInfo.IME_ACTION_SEND:
+                return "发送";
+            case EditorInfo.IME_ACTION_DONE:
+                return "完成";
+            case EditorInfo.IME_ACTION_NEXT:
+                return "下一步";
+            case EditorInfo.IME_ACTION_GO:
+                return "前往";
+            default:
+                return "换行";
+        }
+    }
+
     @Override
     public void onFinishInputView(boolean finishingInput) {
         commitComposingRaw();
         super.onFinishInputView(finishingInput);
+    }
+
+    /** Commit any composing text and slide the keyboard away. */
+    private void hideKeyboard() {
+        commitComposingRaw();
+        requestHideSelf(0);
+    }
+
+    @Override
+    public void onWindowShown() {
+        super.onWindowShown();
+        watchOutsideTouches();
+    }
+
+    /**
+     * Tapping anywhere outside the keyboard (the app area above it)
+     * hides the keyboard. FLAG_WATCH_OUTSIDE_TOUCH makes the system
+     * also deliver an ACTION_OUTSIDE event to this window; the touch
+     * itself still goes to the app underneath, so taps keep working
+     * normally (including tapping another input field, which
+     * re-opens the keyboard for that field).
+     */
+    private void watchOutsideTouches() {
+        try {
+            android.view.Window window = getWindow().getWindow();
+            if (window == null) return;
+            window.addFlags(WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+                    | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL);
+            window.getDecorView().setOnTouchListener((v, event) -> {
+                if (event.getAction() == MotionEvent.ACTION_OUTSIDE) {
+                    hideKeyboard();
+                }
+                return false;
+            });
+        } catch (Exception ignored) {
+            // The ∨ button still works if this ever fails.
+        }
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (panel != PANEL_NONE) {
+                showPanel(PANEL_NONE);
+            } else if (composing.length() > 0) {
+                composing.setLength(0);
+                InputConnection ic = getCurrentInputConnection();
+                if (ic != null) ic.finishComposingText();
+                candidates = Collections.emptyList();
+                associationMode = false;
+                refreshCandidateBar();
+            } else {
+                hideKeyboard();
+            }
+            return true;
+        }
+        return super.onKeyDown(keyCode, event);
     }
 
 // ---- key handling ----
@@ -417,6 +515,12 @@ Prefs.get(this).edit().putInt(Prefs.KEY_LAYOUT, 1).apply();
 }
 refreshCandidateBar();
 }
+return;
+}
+if (code.equals("PHRASES")) {
+commitComposingRaw();
+clearAssociation();
+togglePanel(PANEL_PHRASES);
 return;
 }
 InputConnection ic = getCurrentInputConnection();
@@ -1025,30 +1129,98 @@ panelInner.addView(panelNote(
 }
 
 private void fillEditPanel(boolean dark) {
-String[][] rows = {
-{"←", "→", "↑", "↓", "行首", "行尾"},
-{"选字" + (selectMode? "·开": "·关"), "全选", "复制", "剪切", "粘贴", "⌦"},
-{"撤销", "重做", "删词", "清空输入", "收起键盘", "关闭"},
+// Editing panel modelled on iFlytek: 3 rows x 5 columns of
+// large keys, grey function column on both sides, blue 返回.
+String[][] labels = {
+{"Tab", "复制", "∧", "粘贴", "⌫"},
+{"开头", "‹", selectMode ? "选择·开" : "选择", "›", "Del"},
+{"末尾", "全选", "∨", "剪切", "返回"},
 };
-for (String[] labels: rows) {
+float[] weights = {1f, 1.25f, 1.25f, 1.25f, 1f};
+float density = getResources().getDisplayMetrics().density;
+for (int r = 0; r < labels.length; r++) {
 LinearLayout row = panelRow();
-for (String label: labels) {
-Button b = panelButton(label, dark, 15,
-v -> editAction(label));
-b.setLayoutParams(new LinearLayout.LayoutParams(
-0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+for (int c = 0; c < labels[r].length; c++) {
+String label = labels[r][c];
+int style = 0; // 0 white, 1 grey, 2 blue
+if (c == 0 || c == 4) style = 1;
+if (label.equals("返回")) style = 2;
+if (label.startsWith("选择") && selectMode) style = 2;
+Button b = editKey(label, dark, style);
+LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+0, (int) (56 * density), weights[c]);
+lp.setMargins((int) (3 * density), (int) (3 * density),
+(int) (3 * density), (int) (3 * density));
+b.setLayoutParams(lp);
 row.addView(b);
 }
 panelInner.addView(row);
 }
-panelInner.addView(panelNote(
-"小技巧：滑动空格键移动光标；删除键左滑删词，长按连续删除。", dark));
+}
+
+private Button editKey(String label, boolean dark, int style) {
+Button b = new Button(this);
+b.setText(label);
+b.setTextSize(label.length() == 1 ? 24 : 17);
+b.setAllCaps(false);
+float density = getResources().getDisplayMetrics().density;
+android.graphics.drawable.GradientDrawable bg =
+new android.graphics.drawable.GradientDrawable();
+bg.setCornerRadius(8 * density);
+if (style == 2) {
+bg.setColor(Prefs.accentColor(this));
+b.setTextColor(0xFFFFFFFF);
+} else if (style == 1) {
+bg.setColor(dark ? 0xFF2C2C2E : 0xFFD8D8DE);
+b.setTextColor(dark ? 0xFFFFFFFF : 0xFF111111);
+} else {
+bg.setColor(dark ? 0xFF3A3A3C : 0xFFFFFFFF);
+b.setTextColor(dark ? 0xFFFFFFFF : 0xFF111111);
+}
+b.setBackground(bg);
+b.setPadding(0, 0, 0, 0);
+b.setMinWidth(0);
+b.setMinimumWidth(0);
+b.setMinHeight(0);
+b.setMinimumHeight(0);
+b.setOnClickListener(v -> editAction(label));
+return b;
 }
 
 private void editAction(String label) {
 feedback();
 InputConnection ic = getCurrentInputConnection();
 switch (label) {
+case "Tab":
+sendDownUpKeyEvents(KeyEvent.KEYCODE_TAB);
+break;
+case "∧":
+sendCursorKey(KeyEvent.KEYCODE_DPAD_UP);
+break;
+case "∨":
+sendCursorKey(KeyEvent.KEYCODE_DPAD_DOWN);
+break;
+case "‹":
+sendCursorKey(KeyEvent.KEYCODE_DPAD_LEFT);
+break;
+case "›":
+sendCursorKey(KeyEvent.KEYCODE_DPAD_RIGHT);
+break;
+case "开头":
+sendCursorKey(KeyEvent.KEYCODE_MOVE_HOME);
+break;
+case "末尾":
+sendCursorKey(KeyEvent.KEYCODE_MOVE_END);
+break;
+case "⌫":
+sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL);
+break;
+case "Del":
+if (ic != null) ic.deleteSurroundingTextInCodePoints(0, 1);
+break;
+case "返回":
+showPanel(PANEL_NONE);
+break;
 case "←":
 sendCursorKey(KeyEvent.KEYCODE_DPAD_LEFT);
 break;
@@ -1104,7 +1276,7 @@ case "关闭":
 showPanel(PANEL_NONE);
 break;
 default:
-if (label.startsWith("选字")) {
+if (label.startsWith("选择") || label.startsWith("选字")) {
 selectMode =!selectMode;
 fillPanel();
 }

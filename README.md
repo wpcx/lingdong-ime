@@ -25,7 +25,9 @@
 
 中文：
 
-- 26 键全拼 + 九宫格（T9）两种布局，工具栏随时切换
+- 26 键全拼 + 九宫格（T9）两种布局，工具栏或九宫格「ab」键随时切换；
+  九宫格为讯飞式布局：左侧标点列（，。？！…）、^_^ 常用语键、
+  字母键长按出数字、回车键随输入框显示搜索/发送/完成/换行
 - 双拼：小鹤、自然码（设置中开启）
 - 模糊音：平翘舌、n/l、f/h、r/l、前后鼻音，可分别开关
 - 连续拼音整句候选、简拼、' 分词（如 xi'an）
@@ -88,7 +90,7 @@ emoji 面板。
     export ANDROID_HOME=/path/to/android-sdk
     KEYSTORE_PASS=你的签名密码 bash build.sh
 
-产物：`lingdong-ime-v1.0.apk`。包名 `org.lingdong.keyboard`，
+产物：`lingdong-ime-v1.1.apk`。包名 `org.lingdong.keyboard`，
 minSdk 26（Android 8.0），targetSdk 35。签名密钥 `keystore.jks`
 首次构建时本地生成，请妥善保管且不要提交到仓库；
 升级安装需用同一密钥。
