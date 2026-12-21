@@ -514,10 +514,14 @@ rows.add(r5);
 
 private float rowHeightPx() {
 float density = getResources().getDisplayMetrics().density;
-float base = 70f * heightScale;
-if (mode == Mode.T9) base *= 1.12f;          // 4 tall rows
-else if (mode == Mode.NUM || mode == Mode.SYM) base *= 0.86f; // 5 rows
-else if (numberRow) base *= 0.92f;           // 5 rows with number row
+// 灵动版面向小屏：26 键行高降到 56dp（4 行共 224dp），
+// 九宫格 64dp，数字/符号 5 行 50dp；高度设置仍可整体缩放。
+float base;
+if (mode == Mode.T9) base = 64f;
+else if (mode == Mode.NUM || mode == Mode.SYM) base = 50f;
+else if (numberRow) base = 50f;
+else base = 56f;
+base *= heightScale;
 return base * density;
 }
 

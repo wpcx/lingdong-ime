@@ -16,10 +16,10 @@
 
 ## 适用范围
 
-适合**户外安卓大屏、平板、嵌入式安卓大屏和大尺寸手机**，也适合
-日常手机使用：按键大、布局清楚，工具栏和编辑面板在大屏上点按更稳；
-0 联网、无广告、无跳转，适合长期固定用途的设备。装好启用即可打字，
-进阶功能都在设置里按需开启。
+灵动版主要适合**小屏手机**日常使用：26 键键盘高度已针对小屏
+降低，遮挡输入框更少，九宫格、双拼、联想、剪贴板等功能齐全；
+0 联网、无广告、无跳转。装好启用即可打字，进阶功能都在设置里
+按需开启。（大屏/平板/嵌入式设备可看极简版 minimal-ime。）
 
 ## 功能
 
@@ -91,7 +91,7 @@ emoji 面板。
     export ANDROID_HOME=/path/to/android-sdk
     KEYSTORE_PASS=你的签名密码 bash build.sh
 
-产物：`lingdong-ime-v1.1.4.apk`。包名 `org.lingdong.keyboard`，
+产物：`lingdong-ime-v1.1.5.apk`。包名 `org.lingdong.keyboard`，
 minSdk 26（Android 8.0），targetSdk 35。签名密钥 `keystore.jks`
 首次构建时本地生成，请妥善保管且不要提交到仓库；
 升级安装需用同一密钥。
