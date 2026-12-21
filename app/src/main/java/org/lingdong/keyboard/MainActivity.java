@@ -68,9 +68,10 @@ public final class MainActivity extends Activity {
 
         // ---- input method ----
         root.addView(title("中文输入"));
-        root.addView(body("键盘布局（也可在键盘工具栏切换）"));
-        root.addView(selector(new String[]{"26 键", "九宫格"},
-                new int[]{0, 1}, Prefs.KEY_LAYOUT, 0));
+        root.addView(body("默认键盘（也可在键盘上方图标里切换）"));
+        root.addView(selector(
+                new String[]{"拼音26键", "拼音9键", "英文26键", "英文9键"},
+                new int[]{0, 1, 2, 3}, Prefs.KEY_LAYOUT, 0));
         root.addView(body("双拼方案（仅 26 键布局生效，开启后按双拼键位输入）"));
         root.addView(selector(new String[]{"关闭（全拼）", "小鹤双拼", "自然码双拼"},
                 new int[]{0, 1, 2}, Prefs.KEY_SHUANGPIN, 0));
@@ -240,11 +241,11 @@ public final class MainActivity extends Activity {
         root.addView(body(
                 "中文 26 键：全拼输入，空格选第一个候选，支持连续拼音整句、"
                         + "简拼（如 nh → 你好），' 键可分词（如 xi'an）。\n"
-                        + "九宫格：按数字键输入拼音所在键，候选自动匹配；"
+                        + "九宫格：按数字键输入拼音所在键，候选自动匹配；英文9键同理匹配英文词；"
                         + "工具栏「九宫 / 26键」随时切换。\n"
                         + "双拼：在设置中开启小鹤或自然码后，每字两键。\n"
                         + "英文：打字时上方给出联想和纠错候选，空格确认整词。\n"
-                        + "工具栏：无候选时显示「剪贴 / 短语 / 编辑 / 布局 / 简繁」。\n"
+                        + "键盘上方图标：键盘选择 / 剪贴板 / 常用语 / 编辑 / 简繁，右侧小箭头收起键盘。\n"
                         + "编辑面板：移动光标、选字、全选、复制、剪切、粘贴、撤销。\n"
                         + "小技巧：滑动空格键移动光标；删除键左滑删词、长按连删；"
                         + "字母键长按出数字和符号（键面右上角有提示）。\n"
@@ -252,7 +253,7 @@ public final class MainActivity extends Activity {
                         + "选词后拼音自动清空，候选栏默认不显示拼音。"));
 
         root.addView(title("关于"));
-        root.addView(body("版本 1.1.5\n"
+        root.addView(body("版本 1.1.6\n"
                 + "本应用不申请联网权限，词库打包在应用内，输入内容只保存在本机。\n"
                 + "中文词库来自开源项目雾凇拼音（rime-ice）的基础词库与通用规范汉字表，"
                 + "按 GNU 通用公共许可证第 3 版（GPL-3.0）使用。\n"

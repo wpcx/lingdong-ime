@@ -37,7 +37,7 @@ import java.util.List;
 */
 public final class KeyboardView extends View {
 
-public enum Mode { ZH, T9, EN, NUM, SYM}
+public enum Mode { ZH, T9, EN, EN_T9, NUM, SYM}
 
 public interface Listener {
 void onKey(String code);
@@ -255,7 +255,8 @@ return caps || capsLock;
 
 public void setMode(Mode m) {
 if (m == Mode.NUM || m == Mode.SYM) {
-if (mode == Mode.ZH || mode == Mode.T9 || mode == Mode.EN) returnMode = mode;
+if (mode == Mode.ZH || mode == Mode.T9 || mode == Mode.EN
+|| mode == Mode.EN_T9) returnMode = mode;
 } else {
 returnMode = m;
 }
@@ -273,7 +274,7 @@ return returnMode;
 /** Nine-grid enter key label follows the editor action (搜索/发送/…). */
 public void setEnterLabel(String label) {
 enterLabel = (label == null || label.isEmpty()) ? "换行" : label;
-if (mode == Mode.T9) {
+if (mode == Mode.T9 || mode == Mode.EN_T9) {
 buildRows();
 invalidate();
 }
@@ -290,6 +291,9 @@ setMode(Mode.ZH);
 return true;
 case "MODE_T9":
 setMode(Mode.T9);
+return true;
+case "MODE_EN_T9":
+setMode(Mode.EN_T9);
 return true;
 case "MODE_NUM":
 setMode(Mode.NUM);
@@ -340,7 +344,10 @@ case ZH:
 addLetterRows(true);
 break;
 case T9:
-addT9Rows();
+addT9Rows(false);
+break;
+case EN_T9:
+addT9Rows(true);
 break;
 case EN:
 addLetterRows(false);
@@ -427,7 +434,7 @@ String[][] grid = {
 {"4", "5", "6", "-", "×"},
 {"7", "8", "9", "*", "÷"},
 {".", "0", "%", "=", "/"},
-{returnMode == Mode.EN? "ABC": "中文", "空格", "，", "。", "ENTER"},
+{(returnMode == Mode.EN || returnMode == Mode.EN_T9)? "ABC": "中文", "空格", "，", "。", "ENTER"},
 };
 String[][] codes = {
 {"CHAR:1", "CHAR:2", "CHAR:3", "CHAR:+", "DEL"},
@@ -448,13 +455,16 @@ rows.add(row);
 }
 }
 
-private void addT9Rows() {
+private void addT9Rows(boolean english) {
 // Nine-grid layout modelled on iFlytek: a narrow punctuation
 // column on the left (， 。 ？ ！ …), letter keys without digits
 // (long-press a letter key for its digit), ^_^ opens phrases,
 // "ab" switches to the 26-key layout, and the enter key shows
 // the editor action (搜索 / 发送 / 完成 / 换行 …).
-String[][] side = {
+String[][] side = english? new String[][]{
+{",", "CHAR:,"}, {".", "CHAR:."}, {"?", "CHAR:?"},
+{"!", "CHAR:!"}, {"…", "MODE_SYM"},
+}: new String[][]{
 {"，", "CHAR:，"}, {"。", "CHAR:。"}, {"？", "CHAR:？"},
 {"！", "CHAR:！"}, {"…", "MODE_SYM"},
 };
@@ -480,7 +490,8 @@ li++;
 if (r == 0) {
 row.add(new Key("⌫", "DEL").accent());
 } else if (r == 1) {
-row.add(new Key("ab", "MODE_ZH").accent().textLabel());
+row.add(english? new Key("ABC", "MODE_EN").accent().textLabel()
+: new Key("ab", "MODE_ZH").accent().textLabel());
 } else {
 row.add(new Key("123", "MODE_NUM").accent().textLabel());
 }
@@ -489,7 +500,8 @@ rows.add(row);
 List<Key> r4 = new ArrayList<>();
 r4.add(new Key("符", "MODE_SYM").accent().textLabel());
 r4.add(new Key("空格", "SPACE").textLabel());
-r4.add(new Key("中/英", "MODE_EN").accent().textLabel());
+r4.add(new Key("中/英", english? "MODE_ZH": "MODE_EN")
+.accent().textLabel());
 r4.add(new Key(enterLabel, "ENTER").accent().textLabel());
 rows.add(r4);
 }
@@ -504,7 +516,7 @@ row.add(new Key(s, "CHAR:" + s));
 rows.add(row);
 }
 List<Key> r5 = new ArrayList<>();
-r5.add(new Key(returnMode == Mode.ZH? "中文": "ABC", "MODE_BACK").accent().textLabel());
+r5.add(new Key(returnMode == Mode.ZH || returnMode == Mode.T9? "中文": "ABC", "MODE_BACK").accent().textLabel());
 r5.add(new Key(symbolPage == 0? "更多": "返回", "SYM_PAGE").accent().textLabel());
 r5.add(new Key("空格", "SPACE").textLabel());
 r5.add(new Key("⌫", "DEL").accent());
@@ -517,7 +529,7 @@ float density = getResources().getDisplayMetrics().density;
 // 灵动版面向小屏：26 键行高降到 56dp（4 行共 224dp），
 // 九宫格 64dp，数字/符号 5 行 50dp；高度设置仍可整体缩放。
 float base;
-if (mode == Mode.T9) base = 64f;
+if (mode == Mode.T9 || mode == Mode.EN_T9) base = 64f;
 else if (mode == Mode.NUM || mode == Mode.SYM) base = 50f;
 else if (numberRow) base = 50f;
 else base = 56f;
@@ -1079,7 +1091,8 @@ if (pressed == null) return;
 if ("DEL".equals(pressed.code)) {
 startRepeat();
 } else if (longPressEnabled && pressed.longCode != null
-&& (mode == Mode.ZH || mode == Mode.EN || mode == Mode.T9)) {
+&& (mode == Mode.ZH || mode == Mode.EN || mode == Mode.T9
+|| mode == Mode.EN_T9)) {
 final Key target = pressed;
 longTask = new Runnable() {
 @Override

@@ -5,6 +5,8 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.RectF;
+import android.graphics.drawable.GradientDrawable;
 import android.content.SharedPreferences;
 import android.inputmethodservice.InputMethodService;
 import android.media.AudioManager;
@@ -56,6 +58,7 @@ public final class ImeService extends InputMethodService
     private static final int PANEL_CLIPBOARD = 2;
     private static final int PANEL_PHRASES = 3;
     private static final int PANEL_EDIT = 4;
+    private static final int PANEL_KEYBOARDS = 5;
 
     private static final String[] BUILTIN_PHRASES = {
             "你好", "谢谢", "不好意思", "没问题", "好的", "知道了",
@@ -75,7 +78,8 @@ public final class ImeService extends InputMethodService
     private HorizontalScrollView candidateScroll;
     private ScrollView panelScroll;
     private LinearLayout panelInner;
-    private Button expandButton;
+    private View expandButton;
+    private boolean expandUp = true;
 
     private final StringBuilder composing = new StringBuilder();
     private List<Dict.Candidate> candidates = Collections.emptyList();
@@ -276,16 +280,20 @@ public final class ImeService extends InputMethodService
         candidateScroll.addView(candidateRow);
         bar.addView(candidateScroll);
 
-        expandButton = new Button(this);
-        expandButton.setText("展开");
-        expandButton.setTextSize(13);
-        expandButton.setMinWidth(0);
-        expandButton.setMinimumWidth(0);
-        expandButton.setMinHeight(0);
-        expandButton.setMinimumHeight(0);
-        expandButton.setPadding((int) (8 * density), 0, (int) (8 * density), 0);
-        expandButton.setBackgroundColor(0x00000000);
-        expandButton.setTextColor(dark ? 0xFFFFFFFF : 0xFF111111);
+        expandButton = new View(this) {
+            @Override
+            protected void onDraw(Canvas canvas) {
+                super.onDraw(canvas);
+                drawToolIcon(canvas, expandUp ? ICON_CHEVRON_UP
+                        : ICON_CHEVRON_DOWN, getWidth() / 2f,
+                        getHeight() / 2f, 11 * density,
+                        Prefs.dark(ImeService.this)
+                                ? 0xFFFFFFFF : 0xFF111111, null);
+            }
+        };
+        expandButton.setLayoutParams(new LinearLayout.LayoutParams(
+                (int) (40 * density), ViewGroup.LayoutParams.MATCH_PARENT));
+        expandButton.setContentDescription("展开候选");
         expandButton.setOnClickListener(v -> {
             if (panel == PANEL_CANDIDATES) {
                 showPanel(PANEL_NONE);
@@ -380,9 +388,7 @@ public final class ImeService extends InputMethodService
         if (root != null) {
             root.setBackgroundColor(dark ? 0xFF1C1C1E : 0xFFECECF0);
         }
-        if (expandButton != null) {
-            expandButton.setTextColor(dark ? 0xFFFFFFFF : 0xFF111111);
-        }
+        if (expandButton != null) expandButton.invalidate();
         // user dictionary may have been edited in settings
         dict.setUserWords(loadUserWords());
     }
@@ -396,7 +402,8 @@ public final class ImeService extends InputMethodService
         panel = PANEL_NONE;
         selectMode = false;
         if (panelScroll != null) panelScroll.setVisibility(View.GONE);
-        if (expandButton != null) expandButton.setText("展开");
+        expandUp = true;
+        if (expandButton != null) expandButton.invalidate();
 
         int type = info.inputType & InputType.TYPE_MASK_CLASS;
         int variation = info.inputType & InputType.TYPE_MASK_VARIATION;
@@ -419,10 +426,21 @@ public final class ImeService extends InputMethodService
             keyboard.setEnterLabel(enterLabelFor(info));
             if (numericField) {
                 keyboard.setMode(KeyboardView.Mode.NUM);
-            } else if (Prefs.integer(this, Prefs.KEY_LAYOUT, 0) == 1) {
-                keyboard.setMode(KeyboardView.Mode.T9);
             } else {
-                keyboard.setMode(KeyboardView.Mode.ZH);
+                switch (Prefs.integer(this, Prefs.KEY_LAYOUT, 0)) {
+                    case 1:
+                        keyboard.setMode(KeyboardView.Mode.T9);
+                        break;
+                    case 2:
+                        keyboard.setMode(KeyboardView.Mode.EN);
+                        break;
+                    case 3:
+                        keyboard.setMode(KeyboardView.Mode.EN_T9);
+                        break;
+                    default:
+                        keyboard.setMode(KeyboardView.Mode.ZH);
+                        break;
+                }
             }
         }
         refreshCandidates();
@@ -524,10 +542,13 @@ commitComposingRaw();
 clearAssociation();
 showPanel(PANEL_NONE);
 // remember 26-key vs nine-grid choice
-if (code.equals("MODE_ZH")) {
-Prefs.get(this).edit().putInt(Prefs.KEY_LAYOUT, 0).apply();
-} else if (code.equals("MODE_T9")) {
-Prefs.get(this).edit().putInt(Prefs.KEY_LAYOUT, 1).apply();
+int layout = -1;
+if (code.equals("MODE_ZH")) layout = 0;
+else if (code.equals("MODE_T9")) layout = 1;
+else if (code.equals("MODE_EN")) layout = 2;
+else if (code.equals("MODE_EN_T9")) layout = 3;
+if (layout >= 0) {
+Prefs.get(this).edit().putInt(Prefs.KEY_LAYOUT, layout).apply();
 }
 refreshCandidateBar();
 }
@@ -614,6 +635,11 @@ case "SPACE":
 if ((mode == KeyboardView.Mode.ZH || mode == KeyboardView.Mode.T9)
 && composing.length() > 0 &&!candidates.isEmpty()) {
 pickCandidate(0);
+} else if (mode == KeyboardView.Mode.EN_T9
+&& composing.length() > 0 &&!candidates.isEmpty()) {
+pickCandidate(0);
+ic.commitText(" ", 1);
+refreshCandidateBar();
 } else if (mode == KeyboardView.Mode.EN
 && composing.length() > 0) {
 commitEnglishWord();
@@ -625,7 +651,8 @@ refreshCandidateBar();
 }
 break;
 case "ENTER":
-if ((mode == KeyboardView.Mode.ZH || mode == KeyboardView.Mode.T9)
+if ((mode == KeyboardView.Mode.ZH || mode == KeyboardView.Mode.T9
+|| mode == KeyboardView.Mode.EN_T9)
 && composing.length() > 0 &&!candidates.isEmpty()) {
 pickCandidate(0);
 } else if (mode == KeyboardView.Mode.EN
@@ -701,6 +728,9 @@ pickCandidate(0);
 clearAssociation();
 } else if (mode == KeyboardView.Mode.EN && composing.length() > 0) {
 commitEnglishWord();
+} else if (mode == KeyboardView.Mode.EN_T9
+&& composing.length() > 0 &&!candidates.isEmpty()) {
+pickCandidate(0);
 } else {
 commitComposingRaw();
 clearAssociation();
@@ -784,7 +814,8 @@ text = trad.convert(text);
 ic.commitText(text, 1);
 if (chinese) {
 saveBoost(c.word);
-} else if (mode == KeyboardView.Mode.EN) {
+} else if (mode == KeyboardView.Mode.EN
+|| mode == KeyboardView.Mode.EN_T9) {
 saveEnglishLearned(c.word);
 keyboard.afterLetter();
 }
@@ -818,6 +849,10 @@ int limit = Prefs.candidateLimit(this);
 String input = composing.toString();
 if (mode == KeyboardView.Mode.T9) {
 candidates = dict.queryT9(input, limit);
+} else if (mode == KeyboardView.Mode.EN_T9) {
+candidates = englishPredictOn()
+? english.queryT9(input, limit)
+: Collections.<Dict.Candidate>emptyList();
 } else if (mode == KeyboardView.Mode.EN) {
 candidates = englishCandidates(input, limit);
 } else {
@@ -921,7 +956,8 @@ if (candidateRow == null || keyboard == null) return;
 boolean dark = Prefs.dark(this);
 expandButton.setVisibility(candidates.size() > 5
 ? View.VISIBLE: View.INVISIBLE);
-expandButton.setText(panel == PANEL_CANDIDATES? "收起": "展开");
+expandUp = panel != PANEL_CANDIDATES;
+expandButton.invalidate();
 candidateRow.removeAllViews();
 
 if (Prefs.bool(this, Prefs.KEY_SHOW_PINYIN, false)
@@ -936,23 +972,18 @@ candidateRow.addView(label);
 }
 
 if (candidates.isEmpty() && composing.length() == 0) {
-// toolbar: clipboard / phrases / edit / layout / trad-simp
-candidateRow.addView(toolButton("剪贴", dark,
+// icon toolbar above the keyboard （图标展示功能）
+candidateRow.addView(iconButton(ICON_KEYBOARD, "键盘选择", dark,
+v -> togglePanel(PANEL_KEYBOARDS)));
+candidateRow.addView(iconButton(ICON_CLIPBOARD, "剪贴板", dark,
 v -> togglePanel(PANEL_CLIPBOARD)));
-candidateRow.addView(toolButton("短语", dark,
+candidateRow.addView(iconButton(ICON_PHRASE, "常用语", dark,
 v -> togglePanel(PANEL_PHRASES)));
-candidateRow.addView(toolButton("编辑", dark,
+candidateRow.addView(iconButton(ICON_EDIT, "编辑", dark,
 v -> togglePanel(PANEL_EDIT)));
-KeyboardView.Mode mode = keyboard.getMode();
-if (mode == KeyboardView.Mode.ZH) {
-candidateRow.addView(toolButton("九宫", dark,
-v -> onKey("MODE_T9")));
-} else if (mode == KeyboardView.Mode.T9) {
-candidateRow.addView(toolButton("26键", dark,
-v -> onKey("MODE_ZH")));
-}
 boolean traditional = Prefs.bool(this, Prefs.KEY_TRADITIONAL, false);
-candidateRow.addView(toolButton(traditional? "繁": "简", dark, v -> {
+candidateRow.addView(iconButton(ICON_TRAD,
+traditional? "繁体输出（点按切简体）": "简体输出（点按切繁体）", dark, v -> {
 Prefs.get(this).edit()
 .putBoolean(Prefs.KEY_TRADITIONAL,!traditional).apply();
 refreshCandidateBar();
@@ -970,6 +1001,220 @@ candidateRow.addView(candidateButton(candidates.get(i), i, dark));
 }
 }
 candidateScroll.scrollTo(0, 0);
+}
+
+// ---- toolbar icons （输入法上方功能用图标展示）----
+
+private static final int ICON_KEYBOARD = 0;
+private static final int ICON_CLIPBOARD = 1;
+private static final int ICON_PHRASE = 2;
+private static final int ICON_EDIT = 3;
+private static final int ICON_TRAD = 4;
+private static final int ICON_CHEVRON_UP = 5;
+private static final int ICON_CHEVRON_DOWN = 6;
+
+/** One toolbar function shown as a drawn icon (no text label). */
+private View iconButton(final int icon, String description,
+boolean dark, View.OnClickListener l) {
+float density = getResources().getDisplayMetrics().density;
+final int color = dark? 0xFFFFFFFF: 0xFF333333;
+final String tradChar = Prefs.bool(this, Prefs.KEY_TRADITIONAL, false)
+? "繁": "简";
+View v = new View(this) {
+@Override
+protected void onDraw(Canvas canvas) {
+super.onDraw(canvas);
+drawToolIcon(canvas, icon, getWidth() / 2f, getHeight() / 2f,
+12 * density, color, tradChar);
+}
+};
+v.setLayoutParams(new LinearLayout.LayoutParams(
+(int) (52 * density), ViewGroup.LayoutParams.MATCH_PARENT));
+v.setContentDescription(description);
+v.setOnClickListener(l);
+return v;
+}
+
+/** Stroke-style line icons, centred at (cx, cy), half-size r. */
+private void drawToolIcon(Canvas canvas, int icon, float cx, float cy,
+float r, int color, String tradChar) {
+float density = getResources().getDisplayMetrics().density;
+Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+paint.setColor(color);
+paint.setStyle(Paint.Style.STROKE);
+paint.setStrokeWidth(1.8f * density);
+paint.setStrokeCap(Paint.Cap.ROUND);
+paint.setStrokeJoin(Paint.Join.ROUND);
+switch (icon) {
+case ICON_KEYBOARD: {
+// keyboard outline with key dots
+RectF rect = new RectF(cx - r * 1.25f, cy - r * 0.8f,
+cx + r * 1.25f, cy + r * 0.8f);
+canvas.drawRoundRect(rect, r * 0.35f, r * 0.35f, paint);
+paint.setStyle(Paint.Style.FILL);
+for (int row = 0; row < 2; row++) {
+for (int col = 0; col < 4; col++) {
+canvas.drawCircle(cx + (col - 1.5f) * r * 0.55f,
+cy + (row - 0.5f) * r * 0.62f, 1.6f * density, paint);
+}
+}
+canvas.drawRoundRect(new RectF(cx - r * 0.55f, cy + r * 0.42f,
+cx + r * 0.55f, cy + r * 0.42f + 2.6f * density),
+1.3f * density, 1.3f * density, paint);
+break;
+}
+case ICON_CLIPBOARD: {
+RectF rect = new RectF(cx - r * 0.75f, cy - r * 0.85f,
+cx + r * 0.75f, cy + r);
+canvas.drawRoundRect(rect, r * 0.25f, r * 0.25f, paint);
+canvas.drawRoundRect(new RectF(cx - r * 0.38f, cy - r * 1.05f,
+cx + r * 0.38f, cy - r * 0.55f),
+r * 0.18f, r * 0.18f, paint);
+for (int i = 0; i < 3; i++) {
+float y = cy - r * 0.15f + i * r * 0.42f;
+canvas.drawLine(cx - r * 0.45f, y, cx + r * 0.45f, y, paint);
+}
+break;
+}
+case ICON_PHRASE: {
+// speech bubble with text lines
+RectF rect = new RectF(cx - r * 1.05f, cy - r * 0.85f,
+cx + r * 1.05f, cy + r * 0.55f);
+canvas.drawRoundRect(rect, r * 0.4f, r * 0.4f, paint);
+android.graphics.Path tail = new android.graphics.Path();
+tail.moveTo(cx - r * 0.45f, cy + r * 0.55f);
+tail.lineTo(cx - r * 0.45f, cy + r * 1.05f);
+tail.lineTo(cx + r * 0.05f, cy + r * 0.55f);
+canvas.drawPath(tail, paint);
+for (int i = 0; i < 2; i++) {
+float y = cy - r * 0.35f + i * r * 0.48f;
+canvas.drawLine(cx - r * 0.65f, y,
+cx + (i == 0? r * 0.65f: r * 0.25f), y, paint);
+}
+break;
+}
+case ICON_EDIT: {
+// text cursor with side arrows: < I >
+canvas.drawLine(cx, cy - r * 0.9f, cx, cy + r * 0.9f, paint);
+canvas.drawLine(cx - r * 0.32f, cy - r * 0.9f,
+cx + r * 0.32f, cy - r * 0.9f, paint);
+canvas.drawLine(cx - r * 0.32f, cy + r * 0.9f,
+cx + r * 0.32f, cy + r * 0.9f, paint);
+canvas.drawLine(cx - r * 0.95f, cy, cx - r * 0.6f, cy - r * 0.35f, paint);
+canvas.drawLine(cx - r * 0.95f, cy, cx - r * 0.6f, cy + r * 0.35f, paint);
+canvas.drawLine(cx + r * 0.95f, cy, cx + r * 0.6f, cy - r * 0.35f, paint);
+canvas.drawLine(cx + r * 0.95f, cy, cx + r * 0.6f, cy + r * 0.35f, paint);
+break;
+}
+case ICON_TRAD: {
+paint.setStyle(Paint.Style.FILL);
+paint.setTextAlign(Paint.Align.CENTER);
+paint.setTextSize(19 * density);
+Paint.FontMetrics fm = paint.getFontMetrics();
+canvas.drawText(tradChar == null? "简": tradChar, cx,
+cy - (fm.ascent + fm.descent) / 2f, paint);
+break;
+}
+case ICON_CHEVRON_UP:
+canvas.drawLine(cx - r * 0.7f, cy + r * 0.35f, cx, cy - r * 0.4f, paint);
+canvas.drawLine(cx, cy - r * 0.4f, cx + r * 0.7f, cy + r * 0.35f, paint);
+break;
+default: // chevron down
+canvas.drawLine(cx - r * 0.7f, cy - r * 0.35f, cx, cy + r * 0.4f, paint);
+canvas.drawLine(cx, cy + r * 0.4f, cx + r * 0.7f, cy - r * 0.35f, paint);
+break;
+}
+}
+
+/** 键盘选择 panel: grid of keyboard cards, current one highlighted. */
+private void fillKeyboardsPanel(boolean dark) {
+String[][] cards = {
+{"拼音26键", "拼", "26", "MODE_ZH"},
+{"拼音9键", "拼", "9", "MODE_T9"},
+{"英文26键", "EN", "26", "MODE_EN"},
+{"英文9键", "EN", "9", "MODE_EN_T9"},
+{"数字键盘", "123", "", "MODE_NUM"},
+{"符号键盘", "符", "", "MODE_SYM"},
+};
+KeyboardView.Mode current = keyboard.getMode();
+String currentCode;
+switch (current) {
+case T9: currentCode = "MODE_T9"; break;
+case EN: currentCode = "MODE_EN"; break;
+case EN_T9: currentCode = "MODE_EN_T9"; break;
+case NUM: currentCode = "MODE_NUM"; break;
+case SYM: currentCode = "MODE_SYM"; break;
+default: currentCode = "MODE_ZH"; break;
+}
+float density = getResources().getDisplayMetrics().density;
+for (int start = 0; start < cards.length; start += 3) {
+LinearLayout row = panelRow();
+for (int i = start; i < Math.min(start + 3, cards.length); i++) {
+final String[] card = cards[i];
+final boolean selected = card[3].equals(currentCode);
+LinearLayout cell = new LinearLayout(this);
+cell.setOrientation(LinearLayout.VERTICAL);
+cell.setGravity(Gravity.CENTER);
+GradientDrawable bg = new GradientDrawable();
+bg.setCornerRadius(12 * density);
+bg.setColor(dark? 0xFF2C2C2E: 0xFFFFFFFF);
+if (selected) {
+bg.setStroke((int) (2 * density), 0xFF2F6FDE);
+}
+cell.setBackground(bg);
+cell.setPadding(0, (int) (10 * density), 0, (int) (8 * density));
+final int iconColor = selected? 0xFF2F6FDE
+: (dark? 0xFFFFFFFF: 0xFF333333);
+View icon = new View(this) {
+@Override
+protected void onDraw(Canvas canvas) {
+super.onDraw(canvas);
+float cx = getWidth() / 2f;
+float cy = getHeight() / 2f;
+float r = 17 * density;
+Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+paint.setColor(iconColor);
+paint.setStyle(Paint.Style.STROKE);
+paint.setStrokeWidth(2f * density);
+canvas.drawRoundRect(new RectF(cx - r * 1.25f, cy - r * 0.95f,
+cx + r * 1.25f, cy + r * 0.95f),
+r * 0.4f, r * 0.4f, paint);
+paint.setStyle(Paint.Style.FILL);
+paint.setTextAlign(Paint.Align.CENTER);
+paint.setTextSize((card[1].length() > 1? 15: 19) * density);
+Paint.FontMetrics fm = paint.getFontMetrics();
+canvas.drawText(card[1], cx - (card[2].isEmpty()? 0: r * 0.35f),
+cy - (fm.ascent + fm.descent) / 2f, paint);
+if (!card[2].isEmpty()) {
+paint.setTextSize(13 * density);
+canvas.drawText(card[2], cx + r * 0.72f,
+cy - (fm.ascent + fm.descent) / 2f, paint);
+}
+}
+};
+icon.setLayoutParams(new LinearLayout.LayoutParams(
+(int) (64 * density), (int) (44 * density)));
+cell.addView(icon);
+TextView label = new TextView(this);
+label.setText(card[0]);
+label.setTextSize(14);
+label.setGravity(Gravity.CENTER);
+label.setTextColor(selected? 0xFF2F6FDE
+: (dark? 0xFFFFFFFF: 0xFF333333));
+cell.addView(label);
+cell.setOnClickListener(v -> onKey(card[3]));
+LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+lp.setMargins((int) (5 * density), (int) (5 * density),
+(int) (5 * density), (int) (5 * density));
+cell.setLayoutParams(lp);
+row.addView(cell);
+}
+panelInner.addView(row);
+}
+panelInner.addView(panelNote(
+"手写与笔画需要识别引擎或笔画数据，与完全离线原则冲突，暂未加入。",
+dark));
 }
 
 // ---- panels ----
@@ -1055,6 +1300,9 @@ fillPhrasesPanel(dark);
 break;
 case PANEL_EDIT:
 fillEditPanel(dark);
+break;
+case PANEL_KEYBOARDS:
+fillKeyboardsPanel(dark);
 break;
 default:
 break;

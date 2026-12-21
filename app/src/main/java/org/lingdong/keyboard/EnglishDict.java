@@ -112,6 +112,59 @@ public final class EnglishDict {
         return out;
     }
 
+    private static String t9Of(String w) {
+        StringBuilder sb = new StringBuilder(w.length());
+        for (int i = 0; i < w.length(); i++) {
+            char c = w.charAt(i);
+            if (c >= 'a' && c <= 'c') sb.append('2');
+            else if (c >= 'd' && c <= 'f') sb.append('3');
+            else if (c >= 'g' && c <= 'i') sb.append('4');
+            else if (c >= 'j' && c <= 'l') sb.append('5');
+            else if (c >= 'm' && c <= 'o') sb.append('6');
+            else if (c >= 'p' && c <= 's') sb.append('7');
+            else if (c >= 't' && c <= 'v') sb.append('8');
+            else if (c >= 'w' && c <= 'z') sb.append('9');
+            else return null;
+        }
+        return sb.toString();
+    }
+
+    /** English nine-grid: words whose T9 sequence starts with digits. */
+    public List<Dict.Candidate> queryT9(String digits, int limit) {
+        List<Dict.Candidate> pool = new ArrayList<>();
+        if (digits == null || digits.isEmpty()) return pool;
+        if (ready) {
+            for (String w : sorted) {
+                if (w.length() < digits.length()) continue;
+                String t = t9Of(w);
+                if (t != null && t.startsWith(digits)) {
+                    double sc = scoreOf(w)
+                            + (w.length() == digits.length() ? 5.0 : 0);
+                    pool.add(new Dict.Candidate(w, digits.length(), sc));
+                }
+            }
+        }
+        for (String w : learned.keySet()) {
+            String t = t9Of(w);
+            if (t != null && t.startsWith(digits)) {
+                pool.add(new Dict.Candidate(w, digits.length(),
+                        scoreOf(w) + (w.length() == digits.length() ? 5.0 : 0)));
+            }
+        }
+        Collections.sort(pool, new Comparator<Dict.Candidate>() {
+            public int compare(Dict.Candidate a, Dict.Candidate b) {
+                return Double.compare(b.score, a.score);
+            }
+        });
+        List<Dict.Candidate> out = new ArrayList<>();
+        HashSet<String> seen = new HashSet<>();
+        for (Dict.Candidate c : pool) {
+            if (seen.add(c.word)) out.add(c);
+            if (out.size() >= limit) break;
+        }
+        return out;
+    }
+
     /** All strings one edit (delete/transpose/replace/insert) away. */
     private List<String> edits(String w) {
         HashSet<String> out = new HashSet<>();
