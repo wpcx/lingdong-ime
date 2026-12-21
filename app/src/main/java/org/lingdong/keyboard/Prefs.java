@@ -13,7 +13,8 @@ public final class Prefs {
     public static final String KEY_SOUND = "sound";
     public static final String KEY_THEME = "theme"; // 0 system, 1 light, 2 dark
     public static final String KEY_ACCENT = "accent"; // 0 default 1 blue 2 green 3 purple 4 orange
-    public static final String KEY_CANDIDATES = "candidates";
+    // v2 key: default changed to 15, old stored value must not win
+    public static final String KEY_CANDIDATES = "candidates_v2";
     public static final String KEY_LAYOUT = "layout"; // 0 = 26-key, 1 = T9 nine-grid
     public static final String KEY_SHUANGPIN = "shuangpin"; // 0 off, 1 Xiaohe, 2 Ziranma
     public static final String KEY_FUZZY_ZCS = "fuzzy_zcs"; // zh/ch/sh <-> z/c/s
@@ -52,7 +53,8 @@ public final class Prefs {
     }
 
     public static int candidateLimit(Context ctx) {
-        return integer(ctx, KEY_CANDIDATES, 30);
+        int n = integer(ctx, KEY_CANDIDATES, 15);
+        return Math.max(1, Math.min(999, n));
     }
 
     public static boolean dark(Context ctx) {

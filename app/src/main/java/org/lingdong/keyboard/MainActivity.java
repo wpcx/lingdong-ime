@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.text.InputType;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
@@ -85,9 +86,32 @@ public final class MainActivity extends Activity {
         root.addView(switchRow("繁体输出（候选栏「简/繁」也可切换）",
                 Prefs.KEY_TRADITIONAL, false));
         root.addView(switchRow("候选栏显示拼音", Prefs.KEY_SHOW_PINYIN, false));
-        root.addView(body("候选词个数"));
-        root.addView(selector(new String[]{"15", "30", "60"},
-                new int[]{15, 30, 60}, Prefs.KEY_CANDIDATES, 30));
+        root.addView(body("候选词个数（默认 15，可填 1–999 任意数字）"));
+        LinearLayout candRow = new LinearLayout(this);
+        candRow.setOrientation(LinearLayout.HORIZONTAL);
+        EditText candInput = new EditText(this);
+        candInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        candInput.setText(String.valueOf(Prefs.candidateLimit(this)));
+        candInput.setSelectAllOnFocus(true);
+        candRow.addView(candInput, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button candSave = new Button(this);
+        candSave.setText("保存");
+        TextView candHint = body("");
+        candSave.setOnClickListener(v -> {
+            String text = candInput.getText().toString().trim();
+            try {
+                int n = Integer.parseInt(text);
+                if (n < 1 || n > 999) throw new NumberFormatException();
+                sp.edit().putInt(Prefs.KEY_CANDIDATES, n).apply();
+                candHint.setText("已保存：候选词 " + n + " 个。");
+            } catch (NumberFormatException e) {
+                candHint.setText("请填 1–999 之间的数字。");
+            }
+        });
+        candRow.addView(candSave);
+        root.addView(candRow);
+        root.addView(candHint);
 
         // ---- English ----
         root.addView(title("英文输入"));
@@ -99,7 +123,7 @@ public final class MainActivity extends Activity {
         root.addView(title("功能"));
         root.addView(switchRow("记录剪贴板历史（仅本机，最多 30 条）",
                 Prefs.KEY_CLIPBOARD_RECORD, true));
-        root.addView(switchRow("字母键长按输入数字/符号",
+        root.addView(switchRow("字母键长按选择大小写/数字符号",
                 Prefs.KEY_LONG_PRESS, true));
         root.addView(switchRow("26 键键盘显示数字行",
                 Prefs.KEY_NUMBER_ROW, false));
@@ -228,7 +252,7 @@ public final class MainActivity extends Activity {
                         + "选词后拼音自动清空，候选栏默认不显示拼音。"));
 
         root.addView(title("关于"));
-        root.addView(body("版本 1.1.3\n"
+        root.addView(body("版本 1.1.4\n"
                 + "本应用不申请联网权限，词库打包在应用内，输入内容只保存在本机。\n"
                 + "中文词库来自开源项目雾凇拼音（rime-ice）的基础词库与通用规范汉字表，"
                 + "按 GNU 通用公共许可证第 3 版（GPL-3.0）使用。\n"

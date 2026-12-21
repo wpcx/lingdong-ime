@@ -56,7 +56,7 @@
 
 - 深浅色跟随系统或手动选，5 种主题色
 - 键盘高度三档、单手模式（靠左/靠右）、可选数字行
-- 候选词个数、震动强度、按键音
+- 候选词个数默认 15，设置里可填 1–999 任意数字；震动强度、按键音
 
 未包含：语音、手写（需要联网服务或外部识别引擎，与完全离线冲突）、
 emoji 面板。
@@ -91,7 +91,7 @@ emoji 面板。
     export ANDROID_HOME=/path/to/android-sdk
     KEYSTORE_PASS=你的签名密码 bash build.sh
 
-产物：`lingdong-ime-v1.1.3.apk`。包名 `org.lingdong.keyboard`，
+产物：`lingdong-ime-v1.1.4.apk`。包名 `org.lingdong.keyboard`，
 minSdk 26（Android 8.0），targetSdk 35。签名密钥 `keystore.jks`
 首次构建时本地生成，请妥善保管且不要提交到仓库；
 升级安装需用同一密钥。

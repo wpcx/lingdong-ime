@@ -71,7 +71,7 @@ if [ ! -f keystore.jks ]; then
     -storepass "$PASS" -keypass "$PASS" \
     -dname "CN=Lingdong IME, O=Lingdong, C=CN"
 fi
-APK_OUT="${1:-lingdong-ime-v1.1.3.apk}"
+APK_OUT="${1:-lingdong-ime-v1.1.4.apk}"
 "$BT/apksigner" sign --ks keystore.jks --ks-pass "pass:$PASS" \
   --key-pass "pass:$PASS" \
   --out "$APK_OUT" \
