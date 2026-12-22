@@ -7,8 +7,10 @@ if [ -f "$HOME/workspace/toolchain/env.sh" ]; then
   source "$HOME/workspace/toolchain/env.sh"
 fi
 # Reassemble dictionary from split parts if needed
-if [ ! -f app/src/main/assets/dict.txt ] && [ -d dict-data ]; then
-  cat dict-data/dict.txt.gz.b64.part* | base64 -d | gzip -d > app/src/main/assets/dict.txt
+if [ -d dict-data ]; then
+  [ -f app/src/main/assets/dict.txt ] || cat dict-data/dict.txt.gz.b64.part* | base64 -d | gzip -d > app/src/main/assets/dict.txt
+  [ -f app/src/main/assets/bigram.txt ] || cat dict-data/bigram.txt.gz.b64.part* | base64 -d | gzip -d > app/src/main/assets/bigram.txt
+  [ -f app/src/main/assets/trigram.txt ] || base64 -d dict-data/trigram.txt.gz.b64 | gzip -d > app/src/main/assets/trigram.txt
 fi
 SDK="$ANDROID_HOME"
 BT="$SDK/build-tools/36.0.0"

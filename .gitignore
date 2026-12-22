@@ -7,3 +7,5 @@ keystore.jks
 # assembled locally from split parts (see README)
 app/src/main/assets/dict.txt
 dict-src/base.dict.yaml
+app/src/main/assets/bigram.txt
+app/src/main/assets/trigram.txt
