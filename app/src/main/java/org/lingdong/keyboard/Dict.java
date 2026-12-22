@@ -556,7 +556,46 @@ public final class Dict {
         }
         HashSet<String> seen = new HashSet<>();
 
-        if (digits.length() >= 4) {
+        // Scan exact/prefix matches first so sentence candidates can
+        // be suppressed when a real word already matches the whole
+        // digit string (e.g. 486943 或者, 5478 例如): glued-together
+        // segmentations such as 或有很多 / 结构失调 only add noise
+        // in front of the exact homophones.
+        PriorityQueue<Candidate> exact = topQueue(limit);
+        PriorityQueue<Candidate> exactLow = topQueue(limit);
+        PriorityQueue<Candidate> prefix = topQueue(limit);
+        boolean hasExactWord = false;
+        int start = lowerBoundT9(digits);
+        for (int j = start; j < byT9.length; j++) {
+            int i = byT9[j];
+            String code = t9[i];
+            if (!code.startsWith(digits)) break;
+            double s = scoreOf(i);
+            if (code.length() == digits.length()) {
+                if (words[i].length() >= 2 || weights[i] >= 1000) {
+                    hasExactWord = true;
+                }
+                // Low-frequency / rare exact matches sink below the
+                // relevant candidates instead of crowding the front
+                // (e.g. 泥蚶 for 64426, 呒/㕶 for a single 6 key).
+                // They stay in the list, reachable by expanding;
+                // locking a syllable still lists every homophone.
+                if (weights[i] >= 500 || boost.containsKey(words[i])) {
+                    offer(exact, new Candidate(words[i], digits.length(),
+                            s + 3.0), limit);
+                } else {
+                    offer(exactLow, new Candidate(words[i], digits.length(),
+                            s + 3.0), limit);
+                }
+            } else {
+                double ps = s - (code.length() - digits.length()) * 0.30;
+                int longWord = words[i].length() - (digits.length() / 2 + 2);
+                if (longWord > 0) ps -= longWord * 0.8;
+                offer(prefix, new Candidate(words[i], digits.length(), ps, 2), limit);
+            }
+        }
+
+        if (digits.length() >= 4 && !hasExactWord) {
             int sentenceCount = 0;
             for (Candidate sentence : segmentT9Top(digits, 16)) {
                 if (sentenceCount >= 3) break;
@@ -568,34 +607,37 @@ public final class Dict {
         }
         addUserWords(digits, true, out, seen);
 
-        PriorityQueue<Candidate> exact = topQueue(limit);
-        PriorityQueue<Candidate> prefix = topQueue(limit);
-        int start = lowerBoundT9(digits);
-        for (int j = start; j < byT9.length; j++) {
-            int i = byT9[j];
-            String code = t9[i];
-            if (!code.startsWith(digits)) break;
-            double s = scoreOf(i);
-            if (code.length() == digits.length()) {
-                offer(exact, new Candidate(words[i], digits.length(), s + 3.0), limit);
-            } else {
-                double ps = s - (code.length() - digits.length()) * 0.12;
-                offer(prefix, new Candidate(words[i], digits.length(), ps, 2), limit);
-            }
-        }
-        // initials matches compete with exact matches: typing 64 should
-        // surface 你好, not only single characters with code 64
+        // Initials (jianpin) matches: only words whose character
+        // count matches the digit count (one digit per syllable)
+        // and that are reasonably common, heavily penalised and
+        // merged with prefix matches. Long phrases that merely
+        // share initials with the input (结构失调 for 5478) must
+        // not jump ahead of real candidates.
         if (digits.length() >= 2 && digits.length() <= 6) {
             List<Integer> hits = byInitialsT9Exact.get(digits);
             if (hits != null) {
                 for (int i : hits) {
-                    offer(exact, new Candidate(words[i], digits.length(),
-                            scoreOf(i) + 1.0), limit);
+                    if (words[i].length() != digits.length()) continue;
+                    if (weights[i] < 10000
+                            && !boost.containsKey(words[i])) continue;
+                    offer(prefix, new Candidate(words[i], digits.length(),
+                            scoreOf(i) - 3.0, 3), limit);
                 }
             }
         }
         drain(exact, out, seen);
-        drain(prefix, out, seen);
+        // Prefix/initials next, but reserve room so the demoted
+        // low-frequency exact matches remain reachable by expanding.
+        ArrayList<Candidate> merged = new ArrayList<>();
+        drain(prefix, merged, seen);
+        ArrayList<Candidate> low = new ArrayList<>();
+        drain(exactLow, low, seen);
+        int mergedFront = Math.min(merged.size(), 100);
+        for (int i = 0; i < mergedFront; i++) out.add(merged.get(i));
+        out.addAll(low);
+        for (int i = mergedFront; i < merged.size(); i++) {
+            out.add(merged.get(i));
+        }
         if (out.size() > limit) return out.subList(0, limit);
         return out;
     }
@@ -820,6 +862,18 @@ public final class Dict {
     }
 
     private List<Candidate> segmentT9Top(String digits, int topK) {
+        // Exact syllable segmentation first. Initials-based segments
+        // (e.g. 结构+失调 for 5478, 或+有很多 for 486943) are only a
+        // fallback for pure jianpin input that cannot be segmented
+        // into real syllables at all; mixing them into the same beam
+        // filled candidate slots 2-3 with unrelated glued phrases.
+        List<Candidate> exact = segmentT9Beam(digits, topK, false);
+        if (!exact.isEmpty()) return exact;
+        return segmentT9Beam(digits, topK, true);
+    }
+
+    private List<Candidate> segmentT9Beam(String digits, int topK,
+                                          boolean allowInitials) {
         int n = digits.length();
         // beam search: keep topK partial sentences per position
         List<List<Object[]>> beam = new ArrayList<>();
@@ -832,7 +886,12 @@ public final class Dict {
             for (int j = i + 1; j <= maxLen; j++) {
                 String sub = digits.substring(i, j);
                 Integer idx = bestByT9.get(sub);
-                Integer ini = j - i >= 2 ? bestByInitialsT9.get(sub) : null;
+                Integer ini = allowInitials && j - i >= 2
+                        ? bestByInitialsT9.get(sub) : null;
+                if (ini != null && (words[ini].length() != j - i
+                        || weights[ini] < 10000)) {
+                    ini = null;
+                }
                 for (Object[] state : beam.get(i)) {
                     double base = (Double) state[0];
                     String text = (String) state[1];
@@ -841,7 +900,9 @@ public final class Dict {
                     if (idx != null) {
                         double v = base + Math.log((Math.min(weights[idx], 2000000) + 1.0) / 3.0e7)
                                 - 2.0 + words[idx].length() * 1.6
-                                - (words[idx].length() == 1 && !func.contains(words[idx]) ? 3.0 : 0);
+                                - (words[idx].length() == 1 && !func.contains(words[idx]) ? 3.0 : 0)
+                                - (words[idx].length() == 1 && weights[idx] < 1000
+                                        && !func.contains(words[idx]) ? 4.0 : 0);
                         Integer bg = last.isEmpty() ? null
                                 : bigram.get(last + "\u0001" + words[idx]);
                         if (bg != null) v += Math.log(bg + 1.0) * 0.6;

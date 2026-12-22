@@ -14,6 +14,12 @@
 
 ![灵动输入法界面预览](docs/screenshots/preview.svg)
 
+## v1.1.8 更新
+
+- 九键模糊输入候选收紧：去掉简拼拼凑、超长拼凑等不太相关的候选，
+  低频/生僻字沉底（锁定音节后展开仍可找到全部同音字），
+  候选前列更干净，长句首选更准。
+
 ## 适用范围
 
 灵动版主要适合**小屏手机**日常使用：26 键键盘高度已针对小屏
@@ -93,7 +99,7 @@ emoji 面板。
     export ANDROID_HOME=/path/to/android-sdk
     KEYSTORE_PASS=你的签名密码 bash build.sh
 
-产物：`lingdong-ime-v1.1.7.apk`。包名 `org.lingdong.keyboard`，
+产物：`lingdong-ime-v1.1.8.apk`。包名 `org.lingdong.keyboard`，
 minSdk 26（Android 8.0），targetSdk 35。签名密钥 `keystore.jks`
 首次构建时本地生成，请妥善保管且不要提交到仓库；
 升级安装需用同一密钥。

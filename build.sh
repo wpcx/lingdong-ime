@@ -63,7 +63,7 @@ if [ ! -f keystore.jks ]; then
     -dname "CN=Lingdong IME, O=Lingdong, C=CN"
 fi
 mkdir -p "$HOME/workspace/your_files"
-APK_OUT="${1:-$HOME/workspace/your_files/lingdong-ime-v1.1.7.apk}"
+APK_OUT="${1:-$HOME/workspace/your_files/lingdong-ime-v1.1.8.apk}"
 "$BT/apksigner" sign --ks keystore.jks --ks-pass "pass:$PASS" \
   --key-pass "pass:$PASS" \
   --out "$APK_OUT" \
