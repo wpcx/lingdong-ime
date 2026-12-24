@@ -163,6 +163,21 @@ private PreviewOverlay previewOverlay;
 private final Handler handler = new Handler(Looper.getMainLooper());
 private Runnable repeatTask;
 private boolean repeatFired = false;
+// Multi-touch: each finger tracks its own key, so fast two-thumb typing
+// does not let the second finger overwrite the first finger's key and
+// swallow it on release (same bug fixed in the minimal IME v1.10.0-test2).
+// The first finger down is the primary: it owns long-press, space/delete
+// swipes and delete repeat. Later fingers are plain taps that fire on
+// their own release; if the primary lifts first, the next finger is
+// promoted to primary. `pressed` stays the most recent finger's key for
+// the highlight/preview bubble.
+private final java.util.LinkedHashMap<Integer, Key> activePointers =
+new java.util.LinkedHashMap<>();
+private final java.util.HashMap<Integer, Float> pointerDownX =
+new java.util.HashMap<>();
+private final java.util.HashSet<Integer> consumedPointers =
+new java.util.HashSet<>();
+private int primaryPointerId = -1;
 
 // long-press character for each letter key (numbers / symbols)
 private static final java.util.Map<String, String> LONG_PRESS =
@@ -1240,6 +1255,10 @@ canvas.drawText(bubbleText, bcx, ty, paint);
 
 @Override
 protected void onDetachedFromWindow() {
+activePointers.clear();
+pointerDownX.clear();
+consumedPointers.clear();
+primaryPointerId = -1;
 pressed = null;
 stopRepeat();
 stopLongPress();
@@ -1261,21 +1280,58 @@ case MotionEvent.ACTION_DOWN:
 case MotionEvent.ACTION_POINTER_DOWN: {
 layoutKeys();
 int idx = e.getActionIndex();
-pressed = keyAt(e.getX(idx), e.getY(idx));
+int id = e.getPointerId(idx);
+Key k = keyAt(e.getX(idx), e.getY(idx));
+boolean first = activePointers.isEmpty();
+activePointers.put(id, k);
+pointerDownX.put(id, e.getX(idx));
+// Keep the long-press selection bubble on the primary key.
+pressed = (longActive && !activePointers.isEmpty()
+&& primaryPointerId != -1 && primaryPointerId != id)
+? activePointers.get(primaryPointerId): k;
+invalidate(); // pressed highlight + preview bubble
+if (first) {
+primaryPointerId = id;
 downX = e.getX(idx);
 lastSwipeX = downX;
 longActive = false;
 longOptions = null;
 longFired = false;
 swipeFired = false;
-invalidate(); // pressed highlight + preview bubble
+repeatFired = false;
 schedulePressActions();
+} else if (k != null && "DEL".equals(k.code)) {
+// Second finger holding delete still repeats; the primary
+// finger's own tap is unaffected (consumed is per finger).
+startRepeat();
+}
 return true;
 }
 case MotionEvent.ACTION_MOVE: {
+// Slide-to-correct for non-primary fingers: update only their
+// own key, never the primary's long-press/swipe state.
+for (int i = 0; i < e.getPointerCount(); i++) {
+int id = e.getPointerId(i);
+if (id == primaryPointerId || !activePointers.containsKey(id)) continue;
+Key old = activePointers.get(id);
+Key k = keyAt(e.getX(i), e.getY(i));
+if (k != old) {
+activePointers.put(id, k);
+if (pressed == old) pressed = k;
+if (k != null && "DEL".equals(k.code)) startRepeat();
+}
+}
+int pIdx = e.findPointerIndex(primaryPointerId);
+if (pIdx < 0) {
+invalidate();
+return true;
+}
+float px = e.getX(pIdx);
+float py = e.getY(pIdx);
+Key primaryKey = activePointers.get(primaryPointerId);
 if (longActive && longOptions != null) {
 float seg = 44f * density;
-int sel = 1 + Math.round((e.getX() - downX) / seg);
+int sel = 1 + Math.round((px - downX) / seg);
 sel = Math.max(0, Math.min(2, sel));
 if (sel != longSelected) {
 longSelected = sel;
@@ -1283,10 +1339,10 @@ invalidate();
 }
 return true;
 }
-if (pressed != null && "SPACE".equals(pressed.code)) {
+if (primaryKey != null && "SPACE".equals(primaryKey.code)) {
 // slide on the space bar to move the cursor
 float step = 24f * density;
-float dx = e.getX() - lastSwipeX;
+float dx = px - lastSwipeX;
 while (dx >= step) {
 if (listener != null) listener.onKey("CURSOR_RIGHT");
 lastSwipeX += step;
@@ -1299,23 +1355,28 @@ lastSwipeX -= step;
 dx += step;
 swipeFired = true;
 }
-if (swipeFired) return true;
+if (swipeFired) {
+consumedPointers.add(primaryPointerId);
+return true;
 }
-if (pressed != null && "DEL".equals(pressed.code) && !swipeFired
-&& e.getX() - downX < -48f * density) {
+}
+if (primaryKey != null && "DEL".equals(primaryKey.code) && !swipeFired
+&& px - downX < -48f * density) {
 // swipe left on delete: delete the whole word
 stopRepeat();
 swipeFired = true;
+consumedPointers.add(primaryPointerId);
 if (listener != null) listener.onKey("DEL_WORD");
 invalidate();
 return true;
 }
-Key k = keyAt(e.getX(), e.getY());
-if (k != pressed) {
+Key k = keyAt(px, py);
+if (k != primaryKey) {
 stopRepeat();
 stopLongPress();
-pressed = k;
-downX = e.getX();
+activePointers.put(primaryPointerId, k);
+if (pressed == primaryKey) pressed = k;
+downX = px;
 lastSwipeX = downX;
 invalidate();
 schedulePressActions();
@@ -1324,31 +1385,52 @@ return true;
 }
 case MotionEvent.ACTION_UP:
 case MotionEvent.ACTION_POINTER_UP: {
-stopRepeat();
-stopLongPress();
-if (longActive && longOptions != null) {
+int idx = e.getActionIndex();
+int id = e.getPointerId(idx);
+Key down = activePointers.remove(id);
+pointerDownX.remove(id);
+boolean wasConsumed = consumedPointers.remove(id);
+boolean wasPrimary = (id == primaryPointerId);
+if (wasPrimary && longActive && longOptions != null) {
 String chosen = longOptions[longSelected];
 longActive = false;
 longOptions = null;
-pressed = null;
 longFired = false;
 swipeFired = false;
+stopRepeat();
+stopLongPress();
+promoteNextPointer();
 invalidate();
 if (listener != null) listener.onKey("LONGCHAR:" + chosen);
 performClick();
 return true;
 }
-Key k = keyAt(e.getX(), e.getY());
-Key target = (k != null && k == pressed)? k: pressed;
-pressed = null;
-invalidate(); // bubble disappears
-if (target != null && listener != null && !repeatFired
-&& !longFired && !swipeFired) {
+Key k = keyAt(e.getX(idx), e.getY(idx));
+Key target = (k != null && k == down)? k: down;
+if (wasPrimary) {
+stopLongPress();
+// Keep delete repeating only if a remaining finger is on DEL.
+boolean delHeld = false;
+for (Key held: activePointers.values()) {
+if (held != null && "DEL".equals(held.code)) delHeld = true;
+}
+if (!delHeld) stopRepeat();
+promoteNextPointer();
+} else {
+if (down != null && "DEL".equals(down.code)) {
+boolean delHeld = false;
+for (Key held: activePointers.values()) {
+if (held != null && "DEL".equals(held.code)) delHeld = true;
+}
+if (!delHeld) stopRepeat();
+}
+// Bubble/highlight returns to the finger still held down.
+pressed = activePointers.get(primaryPointerId);
+}
+invalidate(); // bubble disappears or returns to the held key
+if (target != null && listener != null && !wasConsumed) {
 listener.onKey(target.code);
 }
-repeatFired = false;
-longFired = false;
-swipeFired = false;
 performClick();
 return true;
 }
@@ -1357,6 +1439,10 @@ stopRepeat();
 stopLongPress();
 longActive = false;
 longOptions = null;
+activePointers.clear();
+pointerDownX.clear();
+consumedPointers.clear();
+primaryPointerId = -1;
 pressed = null;
 invalidate();
 return true;
@@ -1366,19 +1452,40 @@ return super.onTouchEvent(e);
 }
 }
 
+// After the primary finger lifts, the next held finger takes over
+// long-press/swipe/repeat ownership; with none left, reset to idle.
+private void promoteNextPointer() {
+longFired = false;
+swipeFired = false;
+repeatFired = false;
+if (activePointers.isEmpty()) {
+primaryPointerId = -1;
+pressed = null;
+return;
+}
+primaryPointerId = activePointers.keySet().iterator().next();
+pressed = activePointers.get(primaryPointerId);
+Float dx = pointerDownX.get(primaryPointerId);
+downX = (dx != null)? dx: 0f;
+lastSwipeX = downX;
+schedulePressActions();
+}
 private void schedulePressActions() {
-if (pressed == null) return;
-if ("DEL".equals(pressed.code)) {
-startRepeat();
-} else if (longPressEnabled && pressed.longCode != null
+Key primaryKey = activePointers.get(primaryPointerId);
+if (primaryKey == null) return;
+if ("DEL".equals(primaryKey.code)) {
+// Do not restart (and re-delay) a repeat another finger started.
+if (repeatTask == null) startRepeat();
+} else if (longPressEnabled && primaryKey.longCode != null
 && (mode == Mode.ZH || mode == Mode.EN || mode == Mode.T9
 || mode == Mode.EN_T9)) {
-final Key target = pressed;
+final Key target = primaryKey;
 longTask = new Runnable() {
 @Override
 public void run() {
-if (pressed != target) return;
+if (activePointers.get(primaryPointerId) != target) return;
 longFired = true;
+consumedPointers.add(primaryPointerId);
 if ((mode == Mode.ZH || mode == Mode.EN)
 && target.code.startsWith("CHAR:")
 && target.code.length() == 6
@@ -1420,7 +1527,14 @@ stopRepeat();
 repeatTask = new Runnable() {
 @Override
 public void run() {
-if (pressed!= null && listener!= null) {
+boolean delHeld = false;
+for (java.util.Map.Entry<Integer, Key> en: activePointers.entrySet()) {
+if (en.getValue() != null && "DEL".equals(en.getValue().code)) {
+delHeld = true;
+consumedPointers.add(en.getKey());
+}
+}
+if (delHeld && listener!= null) {
 repeatFired = true;
 listener.onKey("DEL");
 handler.postDelayed(this, 60);
