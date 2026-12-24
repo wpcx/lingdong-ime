@@ -14,6 +14,12 @@
 
 ![灵动输入法界面预览](docs/screenshots/preview.svg)
 
+## v1.1.10 更新
+
+- 修复双手快速连打吞键：每根手指独立跟踪自己按下的键，
+  第二根手指不再覆盖第一根，抬起必上屏；长按选字、空格滑动
+  移光标、删除长按连删、左滑删词保持原有单指逻辑。
+
 ## v1.1.9 更新
 
 - 拼音行讯飞式单独一行：半透明浮在候选栏上方、不占输入法高度，
@@ -118,7 +124,7 @@ emoji 面板。
     export ANDROID_HOME=/path/to/android-sdk
     KEYSTORE_PASS=你的签名密码 bash build.sh
 
-产物：`lingdong-ime-v1.1.9.apk`。包名 `org.lingdong.keyboard`，
+产物：`lingdong-ime-v1.1.10.apk`。包名 `org.lingdong.keyboard`，
 minSdk 26（Android 8.0），targetSdk 35。签名密钥 `keystore.jks`
 首次构建时本地生成，请妥善保管且不要提交到仓库；
 升级安装需用同一密钥。
