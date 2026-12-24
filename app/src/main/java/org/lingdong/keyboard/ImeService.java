@@ -75,13 +75,212 @@ public final class ImeService extends InputMethodService
     private KeyboardView keyboard;
     private View inputFrame;
     private LinearLayout root;
-    private TextView pinyinLabel;
+    private PinyinOverlayView pinyinLabel;
     private LinearLayout candidateRow;
     private HorizontalScrollView candidateScroll;
+    private FrameLayout candidateBarWrap;
+    // Snapshot key (mode|composing|filter|confirmed) the current
+    // candidate list was computed for. The bar refuses to draw a
+    // list whose owner no longer matches the live composition:
+    // a previous composition's candidates must never resurface
+    // (e.g. ru'guo'mei'you still showing while typing pin'yin).
+    private String candidatesOwner = "";
+    // Same owner stamp for the nine-grid left syllable column:
+    // the column, the candidate list and the pinyin row must
+    // all describe the same live composition. The column used
+    // to be updated only on the T9 branch of refreshCandidates
+    // and only rebuilt while T9 was showing, so options from
+    // a previous composition (xiao/xian from an earlier xian)
+    // could stay on screen over a new one (zhi'hui'bing'
+    // mei'you, Bbb's screenshot). Any owner mismatch now
+    // recomputes the column synchronously before painting.
+    private String sideOptionsOwner = "";
+    private boolean refreshingBar = false;
     private ScrollView panelScroll;
     private LinearLayout panelInner;
     private View expandButton;
     private boolean expandUp = true;
+
+    /**
+     * Candidate-bar scroller with a forgiving touch slop:
+     * the stock HorizontalScrollView steals the touch (and
+     * cancels the candidate button's click) after ~8dp of
+     * finger drift, so a tap with a slight slide on a
+     * candidate did nothing. Only a deliberate sideways
+     * swipe (3x the stock slop) starts scrolling; smaller
+     * movements still land as clicks on the candidate.
+     */
+    private final class CandidateScrollView
+            extends HorizontalScrollView {
+        private float downX;
+        private final int slop;
+
+        CandidateScrollView(Context context) {
+            super(context);
+            slop = android.view.ViewConfiguration.get(context)
+                    .getScaledTouchSlop() * 3;
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent ev) {
+            if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                downX = ev.getX();
+            } else if (ev.getActionMasked()
+                    == MotionEvent.ACTION_MOVE
+                    && Math.abs(ev.getX() - downX) <= slop) {
+                return false;
+            }
+            return super.onInterceptTouchEvent(ev);
+        }
+    }
+
+    /**
+     * Panel scroller with the same forgiving touch slop as the
+     * candidate bar: the stock ScrollView steals the touch
+     * (cancelling the candidate button's click) after ~8dp of
+     * vertical finger drift, so a slightly sliding tap in the
+     * expanded candidate panel did nothing. Only a deliberate
+     * swipe (3x the stock slop) starts scrolling.
+     */
+    private final class PanelScrollView extends ScrollView {
+        private float downY;
+        private final int slop;
+
+        PanelScrollView(Context context) {
+            super(context);
+            slop = android.view.ViewConfiguration.get(context)
+                    .getScaledTouchSlop() * 3;
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent ev) {
+            if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                downY = ev.getY();
+            } else if (ev.getActionMasked()
+                    == MotionEvent.ACTION_MOVE
+                    && Math.abs(ev.getY() - downY) <= slop) {
+                return false;
+            }
+            return super.onInterceptTouchEvent(ev);
+        }
+    }
+
+
+    /**
+     * Segmented pinyin row (T9), iFlytek style: a separate row
+     * of its own above the candidate bar, NOT a translucent
+     * overlay on top of the candidate text (Bbb: 讯飞的拼音行
+     * 是另外启一行，并且这个拼音行不占用输入法高度). The row
+     * is a child of the full-screen input frame, laid out
+     * directly above the keyboard root's top edge, so it floats
+     * over the app content: it is not part of the root layout,
+     * the keyboard height and onComputeInsets are unchanged,
+     * and showing/hiding it never moves the keyboard or pushes
+     * the input field up. The row itself is not clickable and
+     * sits inside the input-bar band excluded from the window's
+     * touchable region, so touches on it pass through to the
+     * app underneath and never hide the keyboard.
+     *
+     * Alignment rule (Bbb: 拼音又不对齐了): the first
+     * syllable's left edge lines up with the first candidate's
+     * text left edge. Candidate buttons use 15dp horizontal
+     * padding (the 1.5-char spacing), so the row draws from
+     * x=15dp. Syllables are drawn one by one, each positioned
+     * by measuring the previous syllable plus its separator
+     * with the real Paint, iFlytek-style continuous string.
+     * While the candidate bar is swiped sideways the text (not
+     * the row background) shifts by the same scroll offset, so
+     * it follows the first candidate and clips away instead of
+     * leaving a misaligned remnant. Text is plain pinyin only
+     * - no tone marks (Dict.plainPinyin).
+     */
+    private final class PinyinOverlayView extends View {
+        private String text = "";
+        private boolean darkTheme = false;
+        private float scrollOffset = 0f;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+        PinyinOverlayView() {
+            super(ImeService.this);
+            setBackgroundColor(0x00000000);
+            // Never intercept touches: the row is inside the
+            // pass-through input-bar band (see onComputeInsets).
+            setClickable(false);
+            setFocusable(false);
+        }
+
+        void setPinyin(String py, boolean dark) {
+            text = Dict.plainPinyin(py == null ? "" : py);
+            darkTheme = dark;
+            requestLayout();
+            invalidate();
+        }
+
+        void clearPinyin() {
+            text = "";
+            scrollOffset = 0f;
+            invalidate();
+        }
+
+        /** Follow the candidate bar's horizontal scroll. */
+        void setScrollOffset(float offset) {
+            if (scrollOffset != offset) {
+                scrollOffset = offset;
+                invalidate();
+            }
+        }
+
+        private float textPx() {
+            // iFlytek's pinyin row is large black text, close
+            // to the 20sp candidate size (Bbb's screenshots:
+            // wo'men'de'mei'yi'tian over 我们的每一天）.
+            return 19f * getResources().getDisplayMetrics().scaledDensity;
+        }
+
+        @Override
+        protected void onMeasure(int widthSpec, int heightSpec) {
+            float density = getResources().getDisplayMetrics().density;
+            int w = MeasureSpec.getSize(widthSpec);
+            int h = (int) Math.ceil(24f * density);
+            setMeasuredDimension(w, h);
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            if (text.isEmpty()) return;
+            float density = getResources().getDisplayMetrics().density;
+            // Semi-transparent strip in the candidate bar's
+            // colour (60% transparent / 40% opaque, alpha
+            // 0x66, Bbb's setting; the toolbar icons behind
+            // it show through), so the row reads as attached
+            // to the bar while floating over the app content
+            // above it. Text stays fully opaque.
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(darkTheme ? 0x661C1C1E : 0x66ECECF0);
+            canvas.drawRect(0, 0, getWidth(), getHeight(), paint);
+            paint.setTextSize(textPx());
+            paint.setColor(darkTheme ? 0xFFFFFFFF : 0xFF111111);
+            paint.setTextAlign(Paint.Align.LEFT);
+            Paint.FontMetrics fm = paint.getFontMetrics();
+            float baseline = (getHeight() - fm.ascent - fm.descent) / 2f;
+            // First syllable starts at the candidate text edge
+            // (15dp, minus the bar's scroll offset); each
+            // following syllable starts where the measured
+            // previous syllable + separator ended.
+            float x = 15f * density - scrollOffset;
+            String[] segments = text.split("'", -1);
+            for (int i = 0; i < segments.length; i++) {
+                // Long pinyin strings overflow to the right and
+                // are clipped at the screen edge (fixed 24dp row,
+                // never wraps or grows taller).
+                if (x > getWidth()) break;
+                String seg = segments[i]
+                        + (i < segments.length - 1 ? "'" : "");
+                canvas.drawText(seg, x, baseline, paint);
+                x += paint.measureText(seg);
+            }
+        }
+    }
 
     private final StringBuilder composing = new StringBuilder();
     private List<Dict.Candidate> candidates = Collections.emptyList();
@@ -90,6 +289,25 @@ public final class ImeService extends InputMethodService
     private final java.util.List<String> t9Confirmed = new java.util.ArrayList<>();
     private int candidatePage = 0;
     private int panel = PANEL_NONE;
+    private float heightScale = 1f;
+    // Tap-outside-to-dismiss anti-mis-touch state: only a short,
+    // still, single-finger tap well above the keyboard counts.
+    // The band directly above the keyboard top edge (the app's
+    // input bar, where chat send buttons live) is excluded from
+    // the IME window's touchable region (see onComputeInsets):
+    // taps there reach the app on the first tap and never hide
+    // the keyboard (Bbb: 输入完成后点发送按钮，输入法不用消失).
+    // 144dp covers a tall chat input bar (Muse send button
+    // centre ~44-50dp above the keyboard top in Bbb's
+    // screenshots, button top ~60dp) plus margin; the
+    // floating pinyin row (24dp) sits inside this band too.
+    private static final float INPUT_BAR_BAND_DP = 144f;
+    private long lastKeyAtMs = 0;
+    private float spacerDownX = 0;
+    private float spacerDownY = 0;
+    private long spacerDownAtMs = 0;
+    private int spacerPointerId = -1;
+    private boolean spacerTapValid = false;
     private boolean selectMode = false;
 
     private boolean numericField = false;
@@ -270,28 +488,47 @@ public final class ImeService extends InputMethodService
         root.setBackgroundColor(0x00000000);
         root.setClipChildren(false);
         root.setClipToPadding(false);
-        // 拼音透明行：叠在候选栏上方，不占额外一行（讯飞式）
-        pinyinLabel = new TextView(this);
-        pinyinLabel.setTextSize(16);
-        pinyinLabel.setTextColor(dark ? 0x99CCCCCC : 0x99444444);
-        pinyinLabel.setPadding((int) (20 * density), (int) (1 * density), 0, 0);
-        pinyinLabel.setBackgroundColor(0x00000000);
+        // 拼音行：候选栏上方另外起一行（讯飞式），浮在键盘
+        // 上方覆盖应用内容，不占用输入法高度——它挂在全屏
+        // frame 上贴 root 顶边（见下方 frame.addView 与
+        // InputRootLayout），不进 root 布局，总高和 insets
+        // 不变。左边缘与首选候选文字左边缘严格对齐
+        // （见 PinyinOverlayView）
+        pinyinLabel = new PinyinOverlayView();
         pinyinLabel.setVisibility(View.GONE);
 
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
+        // Candidate bar 40dp (test16: 60 -> 48dp; test17:
+        // Bbb asked lower still, text back to 20sp). The 8dp
+        // saved goes to the keys area (280 -> 288dp, 72dp
+        // pitch), so total height stays 328dp. 20sp text
+        // (~24dp line) fits the 40dp bar unclipped.
         bar.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, (int) (54 * density)));
+                ViewGroup.LayoutParams.MATCH_PARENT, (int) (40 * density)));
 
-        candidateScroll = new HorizontalScrollView(this);
+        candidateScroll = new CandidateScrollView(this);
         candidateScroll.setHorizontalScrollBarEnabled(false);
+        // Pinyin row text follows the first candidate while
+        // the bar is swiped sideways, so it never sits
+        // misaligned over a different candidate; it clips off
+        // the left edge together with the first candidate.
+        candidateScroll.setOnScrollChangeListener(
+                (v, scrollX, scrollY, oldX, oldY) -> {
+                    if (pinyinLabel != null) {
+                        pinyinLabel.setScrollOffset(scrollX);
+                    }
+                });
         candidateScroll.setLayoutParams(new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
         candidateRow = new LinearLayout(this);
         candidateRow.setOrientation(LinearLayout.HORIZONTAL);
         candidateRow.setGravity(Gravity.CENTER_VERTICAL);
-        candidateScroll.addView(candidateRow);
+        candidateScroll.addView(candidateRow,
+new FrameLayout.LayoutParams(
+ViewGroup.LayoutParams.WRAP_CONTENT,
+ViewGroup.LayoutParams.MATCH_PARENT));
         bar.addView(candidateScroll);
 
         expandButton = new View(this) {
@@ -300,13 +537,13 @@ public final class ImeService extends InputMethodService
                 super.onDraw(canvas);
                 drawToolIcon(canvas, expandUp ? ICON_CHEVRON_UP
                         : ICON_CHEVRON_DOWN, getWidth() / 2f,
-                        getHeight() / 2f, 11 * density,
+                        getHeight() / 2f, 8.76f * density,
                         Prefs.dark(ImeService.this)
                                 ? 0xFFFFFFFF : 0xFF111111, null);
             }
         };
         expandButton.setLayoutParams(new LinearLayout.LayoutParams(
-                (int) (40 * density), ViewGroup.LayoutParams.MATCH_PARENT));
+                (int) (36 * density), ViewGroup.LayoutParams.MATCH_PARENT));
         expandButton.setContentDescription("展开候选");
         expandButton.setOnClickListener(v -> {
             if (panel == PANEL_CANDIDATES) {
@@ -329,35 +566,35 @@ public final class ImeService extends InputMethodService
                 Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
                 paint.setColor(hideDark ? 0xFFFFFFFF : 0xFF111111);
                 paint.setStyle(Paint.Style.STROKE);
-                paint.setStrokeWidth(2.5f * density);
+                paint.setStrokeWidth(2f * density);
                 paint.setStrokeCap(Paint.Cap.ROUND);
                 paint.setStrokeJoin(Paint.Join.ROUND);
                 float cx = getWidth() / 2f;
                 float cy = getHeight() / 2f;
-                float w = 8 * density;
-                float h = 5 * density;
+                float w = 8.1f * density;
+                float h = 5.1f * density;
                 canvas.drawLine(cx - w, cy - h, cx, cy + h, paint);
                 canvas.drawLine(cx, cy + h, cx + w, cy - h, paint);
             }
         };
         hideButton.setLayoutParams(new LinearLayout.LayoutParams(
-                (int) (44 * density), ViewGroup.LayoutParams.MATCH_PARENT));
+                (int) (36 * density), ViewGroup.LayoutParams.MATCH_PARENT));
         hideButton.setContentDescription("隐藏键盘");
         hideButton.setOnClickListener(v -> hideKeyboard());
         bar.addView(hideButton);
         FrameLayout barWrap = new FrameLayout(this);
+        candidateBarWrap = barWrap;
         barWrap.setBackgroundColor(dark ? 0xCC1C1C1E : 0xCCECECF0);
         barWrap.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         barWrap.addView(bar);
-        barWrap.addView(pinyinLabel, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP | Gravity.LEFT));
+        // The pinyin row is NOT inside the candidate bar any
+        // more: the bar stays clean, candidate text fully
+        // visible. The row is added to the frame below.
         root.addView(barWrap);
 
-        panelScroll = new ScrollView(this);
+        panelScroll = new PanelScrollView(this);
         panelScroll.setBackgroundColor(dark ? 0xFF1C1C1E : 0xFFECECF0);
         panelScroll.setClipChildren(true);
         panelScroll.setClipToPadding(true);
@@ -371,7 +608,8 @@ public final class ImeService extends InputMethodService
         });
         panelScroll.setVisibility(View.GONE);
         panelScroll.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, (int) (196 * density)));
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (int) (264 * heightScale * density)));
         panelInner = new LinearLayout(this);
         panelInner.setOrientation(LinearLayout.VERTICAL);
         panelInner.setClipChildren(true);
@@ -382,17 +620,88 @@ public final class ImeService extends InputMethodService
         keyboard.setListener(this);
         root.addView(keyboard);
 
-        // 全屏透明层：键盘上方区域的点击由输入法接住并收起，
-        // 不穿透到应用界面；键盘内容贴底部（见 InputRootLayout）
+        // 全屏透明层：输入栏放行带（键盘上方 144dp，见
+        // onComputeInsets）以上的点击由输入法接住并收起，
+        // 不穿透到应用界面；放行带内的点击（发送按钮/输入框）
+        // 直达应用且不收起。键盘内容贴底部（见 InputRootLayout）
         InputRootLayout frame = new InputRootLayout(this);
         inputFrame = frame;
         frame.setLayoutParams(new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
         View spacer = new View(this);
+        // Tap-elsewhere-to-dismiss, hardened against mis-touches
+        // while typing a sentence (Bbb: it used to hide several
+        // times per sentence). Only a complete tap counts -
+        // single finger, DOWN and UP both above the input-bar
+        // pass-through band (INPUT_BAR_BAND_DP over the keyboard
+        // top edge; taps inside the band never reach this spacer
+        // at all, they go to the app - send button, input field -
+        // and do not hide), movement under 12dp, duration under
+        // 400ms. Slides, long presses and second fingers above
+        // the band are swallowed (never reach the app underneath)
+        // but do not hide. A tap landing near the keyboard
+        // (within 64dp above the pass-through band) shortly
+        // after a key press
+        // (<300ms) or while composing is treated as a typing
+        // graze; a deliberate tap far above the keyboard still
+        // hides immediately.
         spacer.setOnTouchListener((v, event) -> {
-            if (event.getAction() == MotionEvent.ACTION_DOWN) {
-                hideKeyboard();
+            float dens = getResources().getDisplayMetrics().density;
+            // Actual laid-out top of the keyboard root inside
+            // the frame (not frameH-rootH arithmetic, which is
+            // wrong if the root is not flush with the frame
+            // bottom, e.g. navigation-bar padding).
+            int rootTop = (root == null || root.getHeight() == 0)
+                    ? v.getHeight()
+                    : root.getTop();
+            float safeTop = rootTop - INPUT_BAR_BAND_DP * dens;
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    spacerPointerId = event.getPointerId(0);
+                    spacerDownX = event.getX();
+                    spacerDownY = event.getY();
+                    spacerDownAtMs = event.getEventTime();
+                    spacerTapValid = event.getPointerCount() == 1
+                            && spacerDownY < safeTop;
+                    break;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                    // second finger anywhere: not a dismiss tap
+                    spacerTapValid = false;
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (spacerTapValid
+                            && (Math.abs(event.getX() - spacerDownX)
+                                    > 12f * dens
+                            || Math.abs(event.getY() - spacerDownY)
+                                    > 12f * dens)) {
+                        spacerTapValid = false;
+                    }
+                    break;
+                case MotionEvent.ACTION_UP: {
+                    boolean tap = spacerTapValid
+                            && event.getPointerCount() == 1
+                            && event.getPointerId(0) == spacerPointerId
+                            && event.getY() < safeTop
+                            && event.getEventTime() - spacerDownAtMs <= 400;
+                    spacerTapValid = false;
+                    spacerPointerId = -1;
+                    if (tap) {
+                        boolean nearKeyboard =
+                                spacerDownY > rootTop - (INPUT_BAR_BAND_DP + 64f) * dens;
+                        boolean typingGraze = nearKeyboard
+                                && (composing.length() > 0
+                                || event.getEventTime() - lastKeyAtMs < 300);
+                        if (!typingGraze) hideKeyboard();
+                    }
+                    break;
+                }
+                case MotionEvent.ACTION_CANCEL:
+                    spacerTapValid = false;
+                    spacerPointerId = -1;
+                    break;
+                default:
+                    break;
             }
             return true;
         });
@@ -400,6 +709,17 @@ public final class ImeService extends InputMethodService
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
         frame.addView(root, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        // Pinyin row floats directly above the root's top edge
+        // (InputRootLayout positions it there). It is outside
+        // the root layout, so it adds no IME height: keyboard
+        // position, total height and insets are exactly as
+        // without it, and it overlays app content instead of
+        // pushing the input field up. Not clickable, and inside
+        // the pass-through input-bar band, so taps on it reach
+        // the app and never hide the keyboard.
+        frame.addView(pinyinLabel, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         KeyboardView.PreviewOverlay overlay =
@@ -410,14 +730,16 @@ public final class ImeService extends InputMethodService
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
         applyPrefs();
-        refreshCandidateBar();
+        // A recreated input view must not repaint a leftover
+        // candidate list: recompute from the live composition
+        // (empty composition -> toolbar, never old candidates).
+        refreshCandidates();
         return frame;
     }
 
     private void applyPrefs() {
         if (keyboard == null) return;
         boolean dark = Prefs.dark(this);
-        float heightScale;
         switch (Prefs.integer(this, Prefs.KEY_HEIGHT, 1)) {
             case 0:
                 heightScale = 0.85f;
@@ -457,7 +779,19 @@ public final class ImeService extends InputMethodService
         super.onStartInputView(info, restarting);
         composing.setLength(0);
         candidates = Collections.emptyList();
+        candidatesOwner = ownerKey();
         associationMode = false;
+        t9SyllableFilter = null;
+        t9Confirmed.clear();
+        candidatePage = 0;
+        if (keyboard != null) {
+            updateT9SideOptions();
+            keyboard.setComposingActive(false);
+        }
+        if (pinyinLabel != null) {
+            pinyinLabel.clearPinyin();
+            pinyinLabel.setVisibility(View.GONE);
+        }
         panel = PANEL_NONE;
         selectMode = false;
         if (panelScroll != null) panelScroll.setVisibility(View.GONE);
@@ -506,6 +840,15 @@ public final class ImeService extends InputMethodService
             }
         }
         refreshCandidates();
+        // Force a layout pass after the window is shown so
+        // onComputeInsets runs again with real laid-out
+        // positions (the first compute can happen before
+        // layout, with estimated geometry).
+        if (inputFrame != null) {
+            inputFrame.post(() -> {
+                if (inputFrame != null) inputFrame.requestLayout();
+            });
+        }
     }
 
     /** Nine-grid enter key label from the editor's IME action. */
@@ -547,11 +890,76 @@ public final class ImeService extends InputMethodService
         super.onComputeInsets(outInsets);
         try {
             if (inputFrame == null || root == null) return;
-            int top = inputFrame.getHeight() - root.getHeight();
+            float dens = getResources().getDisplayMetrics().density;
+            // Coordinates must be relative to the origin of the
+            // window frame (Insets.touchableRegion spec), not
+            // assumed to equal frame-local coordinates: the
+            // input frame may sit below decor padding, and the
+            // root may not be flush with the frame bottom
+            // (navigation-bar area). Use actual laid-out
+            // positions: frame location in window + root top
+            // inside the frame. The previous frameH-rootH
+            // arithmetic could place the pass-through band
+            // away from the real input bar, so taps on the
+            // chat send button still landed on the spacer and
+            // hid the keyboard (Bbb, test11-test14).
+            int[] frameLoc = new int[2];
+            inputFrame.getLocationInWindow(frameLoc);
+            int frameW = inputFrame.getWidth();
+            int frameH = inputFrame.getHeight();
+            int top;
+            if (root.getHeight() > 0 && frameH > 0) {
+                top = frameLoc[1] + root.getTop();
+            } else {
+                // Not laid out yet (first compute): estimate
+                // from the decor height minus the known
+                // keyboard height (40dp bar + 264dp keys) so
+                // the band is roughly right from the start;
+                // a relayout is posted in onStartInputView to
+                // recompute with real positions.
+                View decor = getWindow().getWindow().getDecorView();
+                int decorH = decor.getHeight();
+                if (decorH <= 0) {
+                    decorH = getResources().getDisplayMetrics()
+                            .heightPixels;
+                }
+                if (frameW <= 0) frameW = decor.getWidth();
+                if (frameH <= 0) frameH = decorH;
+                top = decorH - Math.round((40f + 264f * heightScale) * dens);
+            }
             if (top < 0) top = 0;
+            // Insets are based on the root only: the floating
+            // pinyin row above it must not count as IME height
+            // or push the app's input field up.
             outInsets.contentTopInsets = top;
             outInsets.visibleTopInsets = top;
-            outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_FRAME;
+            // Touchable region = everything except the input-bar
+            // band (144dp) directly above the keyboard: taps in
+            // that band (chat send button, the input field
+            // itself, the floating pinyin row) pass through to
+            // the app and never hide the keyboard (Bbb: 点发送
+            // 按钮输入法不用消失). Above the band the full-screen
+            // spacer still catches taps for tap-elsewhere-to-
+            // dismiss (and itself refuses to hide for any tap
+            // inside the band if an OEM ignores the region),
+            // and the keyboard root stays touchable as before.
+            // Content insets are unchanged, so app layout does
+            // not move.
+            int winW = frameLoc[0] + frameW;
+            int winH = frameLoc[1] + frameH;
+            if (winW > 0 && winH > 0 && top > 0) {
+                int bandTop = top
+                        - Math.round(INPUT_BAR_BAND_DP * dens);
+                if (bandTop < 0) bandTop = 0;
+                outInsets.touchableInsets =
+                        Insets.TOUCHABLE_INSETS_REGION;
+                outInsets.touchableRegion.set(0, 0, winW, bandTop);
+                outInsets.touchableRegion.union(
+                        new android.graphics.Rect(0, top, winW, winH));
+            } else {
+                outInsets.touchableInsets =
+                        Insets.TOUCHABLE_INSETS_FRAME;
+            }
         } catch (Exception ignored) {
         }
     }
@@ -573,12 +981,21 @@ public final class ImeService extends InputMethodService
 
 @Override
 public void onKey(String code) {
+lastKeyAtMs = android.os.SystemClock.uptimeMillis();
 feedback();
-if (keyboard.handleInternal(code)) {
-if (!code.equals("SHIFT") &&!code.equals("SYM_PAGE")) {
+// Settle any composing text BEFORE a mode switch changes the
+// mode: commitComposingRaw must judge the old composition by
+// the mode it was typed in, not the destination mode (otherwise
+// T9 digits are committed raw when switching to 26-key, and
+// 26-key pinyin letters are left/committed when switching to T9).
+boolean modeSwitch = code.startsWith("MODE_");
+if (modeSwitch) {
 commitComposingRaw();
 clearAssociation();
 showPanel(PANEL_NONE);
+}
+if (keyboard.handleInternal(code)) {
+if (!code.equals("SHIFT") &&!code.equals("SYM_PAGE")) {
 // remember 26-key vs nine-grid choice
 int layout = -1;
 switch (keyboard.getMode()) {
@@ -622,14 +1039,22 @@ refreshCandidates();
 return;
 }
 if (code.equals("CLEAR_COMPOSING")) {
+if (mode == KeyboardView.Mode.EN && composing.length() > 0) {
+InputConnection cic = getCurrentInputConnection();
+if (cic != null) {
+cic.deleteSurroundingTextInCodePoints(composing.length(), 0);
+}
+}
 composing.setLength(0);
 t9SyllableFilter = null;
 t9Confirmed.clear();
-ic.finishComposingText();
+clearEditorComposing(ic);
 candidates = Collections.emptyList();
 associationMode = false;
+candidatePage = 0;
+if (pinyinLabel != null) pinyinLabel.setVisibility(View.GONE);
 refreshCandidateBar();
-keyboard.setT9SideOptions(null);
+updateT9SideOptions();
 keyboard.setComposingActive(false);
 return;
 }
@@ -640,13 +1065,21 @@ return;
 if (code.startsWith("T9:")) {
 t9SyllableFilter = null;
 composing.append(code.substring(3));
-ic.setComposingText(composing.toString(), 1);
+// Unconfirmed T9 digits must never appear in the input box;
+// keep the editor composing region empty from the start
+// instead of writing digits and blanking them afterwards.
+ic.setComposingText("", 1);
 refreshCandidates();
 return;
 }
 
 if (code.startsWith("LONGCHAR:")) {
-commitThen(code.substring(9));
+String ch = code.substring(9);
+// Chinese long-press quotes come in pairs: “ then ”, ‘ then ’,
+// decided by the quotes already before the cursor.
+if (ch.equals("“")) ch = pairedQuote("“", "”");
+else if (ch.equals("‘")) ch = pairedQuote("‘", "’");
+commitThen(ch);
 return;
 }
 
@@ -655,23 +1088,53 @@ String ch = code.substring(5);
 if (mode == KeyboardView.Mode.ZH && ch.length() == 1
 && ch.charAt(0) >= 'a' && ch.charAt(0) <= 'z') {
 composing.append(ch);
-ic.setComposingText(composing.toString(), 1);
+// Unconfirmed 26-key pinyin must not appear in the input
+// box; the composition lives only in the candidate bar
+// until a candidate/space/enter commits it.
+ic.setComposingText("", 1);
 refreshCandidates();
 } else if (mode == KeyboardView.Mode.ZH && ch.equals("'")
 && composing.length() > 0) {
 composing.append('\'');
-ic.setComposingText(composing.toString(), 1);
+ic.setComposingText("", 1);
 refreshCandidates();
+} else if (mode == KeyboardView.Mode.ZH && ch.equals("'")) {
+// Idle tap on the ' key in Chinese mode: full-width paired
+// quote, not the half-width apostrophe (that is only the
+// syllable separator while composing, handled above).
+commitThen(pairedQuote("‘", "’"));
 } else if (mode == KeyboardView.Mode.EN && isEnglishWordChar(ch)
 && englishPredictOn()) {
-composing.append(ch);
-ic.setComposingText(composing.toString(), 1);
+// English 26-key is native direct typing (Bbb, test16):
+// each letter goes straight into the input box, no waiting
+// for a pick. composing only tracks the current word so
+// candidates can offer completions/corrections as a
+// secondary choice; picking one replaces the tracked word
+// in the box. Chinese 26-key/T9 still keep unconfirmed
+// text out of the box.
+if (composing.length() > 0
+&& !editorEndsWith(ic, composing.toString())) {
+// Cursor moved away from the tracked word (tap in the
+// editor): start tracking a fresh word here.
+composing.setLength(0);
+}
+String out = composing.length() == 0 ? autoCap(ch) : ch;
+composing.append(out);
+ic.commitText(out, 1);
+keyboard.afterLetter();
 refreshCandidates();
 } else if (mode == KeyboardView.Mode.EN && isEnglishWordChar(ch)) {
 ic.commitText(autoCap(ch), 1);
 keyboard.afterLetter();
 } else {
 commitThen(ch);
+if (mode == KeyboardView.Mode.SYM
+&& !keyboard.isSymbolLocked()) {
+// Unlocked symbol panel: one pick returns to the
+// keyboard; locked panel stays for multiple symbols.
+keyboard.setMode(keyboard.getReturnMode());
+refreshCandidateBar();
+}
 }
 return;
 }
@@ -679,15 +1142,30 @@ return;
 switch (code) {
 case "DEL":
 t9SyllableFilter = null;
-if (composing.length() > 0) {
+if (mode == KeyboardView.Mode.EN && composing.length() > 0) {
+// Direct-typed English: delete the letter in the box and
+// keep the tracked word / candidates in sync.
 composing.deleteCharAt(composing.length() - 1);
+ic.deleteSurroundingTextInCodePoints(1, 0);
 if (composing.length() == 0) {
-ic.finishComposingText();
 candidates = Collections.emptyList();
 associationMode = false;
-} else if (mode != KeyboardView.Mode.T9
-&& mode != KeyboardView.Mode.EN_T9) {
-ic.setComposingText(composing.toString(), 1);
+}
+refreshCandidates();
+} else if (composing.length() > 0) {
+composing.deleteCharAt(composing.length() - 1);
+if (composing.length() == 0) {
+// finishComposingText() alone leaves the last composing
+// character in the box; blank it first.
+clearEditorComposing(ic);
+candidates = Collections.emptyList();
+associationMode = false;
+t9Confirmed.clear();
+} else {
+// Composition is never shown in the box (any mode), so
+// deleting a composing letter just keeps the editor
+// composing region blank.
+ic.setComposingText("", 1);
 }
 refreshCandidates();
 } else {
@@ -698,10 +1176,20 @@ refreshCandidateBar();
 break;
 case "DEL_WORD":
 if (composing.length() > 0) {
+if (mode == KeyboardView.Mode.EN) {
+// The tracked English word is already in the box.
+ic.deleteSurroundingTextInCodePoints(composing.length(), 0);
+}
 composing.setLength(0);
-ic.finishComposingText();
+clearEditorComposing(ic);
 candidates = Collections.emptyList();
 associationMode = false;
+t9SyllableFilter = null;
+t9Confirmed.clear();
+candidatePage = 0;
+updateT9SideOptions();
+keyboard.setComposingActive(false);
+if (pinyinLabel != null) pinyinLabel.setVisibility(View.GONE);
 refreshCandidateBar();
 } else {
 deleteWordBeforeCursor(ic);
@@ -720,7 +1208,15 @@ refreshCandidateBar();
 && composing.length() > 0) {
 commitEnglishWord();
 ic.commitText(" ", 1);
+// commitEnglishWord clears the candidate list but does not
+// repaint the bar; without this the settled word's
+// candidates stayed on screen (and tappable, re-committing
+// the word) until the next keystroke.
+refreshCandidateBar();
 } else {
+// Composing with no candidates: settle/discard it first so
+// the raw letters/digits and stale state do not survive.
+if (composing.length() > 0) commitComposingRaw();
 clearAssociation();
 ic.commitText(" ", 1);
 refreshCandidateBar();
@@ -733,7 +1229,12 @@ if ((mode == KeyboardView.Mode.ZH || mode == KeyboardView.Mode.T9
 pickCandidate(0);
 } else if (mode == KeyboardView.Mode.EN
 && composing.length() > 0) {
+// Direct typing: the word is already in the box; enter
+// just settles tracking and sends a real enter.
 commitEnglishWord();
+clearAssociation();
+sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER);
+refreshCandidateBar();
 } else if (composing.length() > 0) {
 commitComposingRaw();
 } else {
@@ -745,11 +1246,19 @@ break;
 case "CURSOR_LEFT":
 if (composing.length() == 0) {
 sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_LEFT);
+} else if (mode == KeyboardView.Mode.EN) {
+commitEnglishWord();
+sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_LEFT);
+refreshCandidateBar();
 }
 break;
 case "CURSOR_RIGHT":
 if (composing.length() == 0) {
 sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_RIGHT);
+} else if (mode == KeyboardView.Mode.EN) {
+commitEnglishWord();
+sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_RIGHT);
+refreshCandidateBar();
 }
 break;
 default:
@@ -790,6 +1299,21 @@ return ch.toUpperCase();
 return ch;
 }
 
+/** Next quote of a Chinese pair: close if an open is unmatched. */
+private String pairedQuote(String open, String close) {
+InputConnection ic = getCurrentInputConnection();
+if (ic == null) return open;
+CharSequence before = ic.getTextBeforeCursor(500, 0);
+if (before == null) return open;
+int opens = 0, closes = 0;
+for (int i = 0; i < before.length(); i++) {
+String c = before.subSequence(i, i + 1).toString();
+if (c.equals(open)) opens++;
+else if (c.equals(close)) closes++;
+}
+return opens > closes ? close : open;
+}
+
 /**
 * Commit whatever is being composed (best candidate for Chinese,
 * the word itself for English), then commit the given character.
@@ -816,37 +1340,92 @@ if (mode == KeyboardView.Mode.EN) keyboard.afterLetter();
 refreshCandidateBar();
 }
 
+/** True when the text right before the cursor ends with s. */
+private boolean editorEndsWith(InputConnection ic, String s) {
+if (ic == null || s == null || s.isEmpty()) return false;
+CharSequence before = ic.getTextBeforeCursor(s.length(), 0);
+return before != null && before.toString().equals(s);
+}
+
 private void commitEnglishWord() {
-InputConnection ic = getCurrentInputConnection();
-if (ic == null || composing.length() == 0) return;
+if (composing.length() == 0) return;
+// Direct typing: the word is already in the input box.
+// Settling only learns it and drops the tracking state;
+// committing it again would duplicate it.
 String word = composing.toString();
-ic.commitText(word, 1);
 saveEnglishLearned(word);
 composing.setLength(0);
 candidates = Collections.emptyList();
 associationMode = false;
+t9SyllableFilter = null;
+t9Confirmed.clear();
+candidatesOwner = ownerKey();
+updateT9SideOptions();
+keyboard.setComposingActive(false);
 keyboard.afterLetter();
 }
 
-private void commitComposingRaw() {
-if (composing.length() == 0) return;
-InputConnection ic = getCurrentInputConnection();
-if (ic != null) {
-KeyboardView.Mode m = keyboard.getMode();
-if (m == KeyboardView.Mode.T9 || m == KeyboardView.Mode.EN_T9) {
-// 九宫格编码串不上屏：有候选上最佳候选，没有就丢弃
-if (!candidates.isEmpty()) {
-ic.commitText(displayWord(candidates.get(0)), 1);
-} else {
+/** Blank the editor composing region without leaving its text. */
+private void clearEditorComposing(InputConnection ic) {
+if (ic == null) return;
+ic.setComposingText("", 1);
 ic.finishComposingText();
 }
-} else {
-ic.commitText(composing.toString(), 1);
-}
-}
+
+/** Drop every piece of composing/candidate state. */
+private void resetComposingState() {
 composing.setLength(0);
 candidates = Collections.emptyList();
 associationMode = false;
+t9SyllableFilter = null;
+t9Confirmed.clear();
+candidatePage = 0;
+// Stamp both owners only after every piece of composition
+// state is cleared, so the stamps describe the empty
+// composition they will be validated against.
+candidatesOwner = ownerKey();
+if (keyboard != null) {
+updateT9SideOptions();
+keyboard.setComposingActive(false);
+}
+if (pinyinLabel != null) {
+pinyinLabel.clearPinyin();
+pinyinLabel.setVisibility(View.GONE);
+}
+}
+
+private void commitComposingRaw() {
+if (composing.length() == 0) {
+// Still drop stale candidate/syllable state so a previous
+// composition cannot resurface on the next key press.
+boolean stale = !candidates.isEmpty() || !t9Confirmed.isEmpty()
+|| t9SyllableFilter != null;
+if (stale) {
+resetComposingState();
+refreshCandidateBar();
+}
+return;
+}
+InputConnection ic = getCurrentInputConnection();
+if (ic != null) {
+KeyboardView.Mode m = keyboard.getMode();
+if (m == KeyboardView.Mode.EN) {
+// Direct-typed English is already in the box; settling
+// (mode switch / hide / finish) must not commit it again.
+saveEnglishLearned(composing.toString());
+} else if (!candidates.isEmpty()
+&& candidatesOwner.equals(ownerKey())
+&& !candidates.get(0).word.equals(composing.toString())) {
+// Chinese (26-key or T9) / English T9: unconfirmed pinyin
+// letters or digit strings never go into the box; commit
+// the best candidate, or discard when there is none. The
+// raw-pinyin fallback candidate does not count.
+ic.commitText(displayWord(candidates.get(0)), 1);
+} else {
+clearEditorComposing(ic);
+}
+}
+resetComposingState();
 refreshCandidateBar();
 }
 
@@ -885,9 +1464,93 @@ private boolean isCjkPunct(char c) {
 return "，。？！、；：…—·“”‘’《》（）".indexOf(c) >= 0;
 }
 
+/** Identity of the composition the candidate list must belong to. */
+private String ownerKey() {
+String mode = keyboard == null ? "?" : keyboard.getMode().name();
+return mode + "|" + composing + "|"
++ (t9SyllableFilter == null ? "" : t9SyllableFilter)
++ "|" + String.join("'", t9Confirmed);
+}
+
+/**
+ * Recompute the nine-grid left column from the live
+ * composition and stamp it with the current owner. Outside
+ * T9 composing the column is cleared (idle T9 shows the
+ * punctuation column), so no previous composition's
+ * syllables can survive a mode switch, a pick, a clear or
+ * deleting back to empty.
+ */
+private void updateT9SideOptions() {
+if (keyboard == null) return;
+java.util.List<String> options = null;
+if (keyboard.getMode() == KeyboardView.Mode.T9
+        && composing.length() > 0) {
+String input = composing.toString();
+int used = 0;
+for (String syl : t9Confirmed) used += Dict.toT9(syl).length();
+String rest = used < input.length()
+        ? input.substring(used) : "";
+options = rest.isEmpty()
+        ? dict.t9Syllables(input) : dict.t9Syllables(rest);
+}
+keyboard.setT9SideOptions(options);
+sideOptionsOwner = ownerKey();
+}
+
 private void pickCandidate(int index) {
-if (index < 0 || index >= candidates.size()) return;
-Dict.Candidate c = candidates.get(index);
+pickCandidate(index, null, null);
+}
+
+/**
+ * Pick a candidate. tappedWord/tappedCommit carry what the
+ * user actually saw and tapped (null for space-key picks).
+ * Owner validation exists to stop AUTOMATIC commits (space,
+ * settle) from using a stale list; it must never swallow an
+ * explicit tap (Bbb: 候选词会出现点了没有进入输入框的情况).
+ * On owner mismatch the list is recomputed synchronously and
+ * the tap is honoured against the fresh list: same word if
+ * it is still there, otherwise the candidate at the tapped
+ * position; only if the fresh list is empty does the tapped
+ * word itself commit.
+ */
+private void pickCandidate(int index, String tappedWord,
+String tappedCommit) {
+lastKeyAtMs = android.os.SystemClock.uptimeMillis();
+if (!candidatesOwner.equals(ownerKey())) {
+refreshCandidates();
+int found = -1;
+if (tappedWord != null) {
+for (int i = 0; i < candidates.size(); i++) {
+if (candidates.get(i).word.equals(tappedWord)) {
+found = i;
+break;
+}
+}
+}
+if (found >= 0) {
+index = found;
+} else if (!candidates.isEmpty()) {
+index = Math.min(Math.max(index, 0),
+candidates.size() - 1);
+} else if (tappedCommit != null) {
+commitPickedCandidate(new Dict.Candidate(
+tappedWord, tappedCommit, 0, 0));
+return;
+} else {
+return;
+}
+}
+if (index < 0 || index >= candidates.size()) {
+if (tappedCommit != null) {
+commitPickedCandidate(new Dict.Candidate(
+tappedWord, tappedCommit, 0, 0));
+}
+return;
+}
+commitPickedCandidate(candidates.get(index));
+}
+
+private void commitPickedCandidate(Dict.Candidate c) {
 InputConnection ic = getCurrentInputConnection();
 if (ic == null) return;
 KeyboardView.Mode mode = keyboard.getMode();
@@ -897,7 +1560,18 @@ String text = c.commit;
 if (chinese && Prefs.bool(this, Prefs.KEY_TRADITIONAL, false)) {
 text = trad.convert(text);
 }
+if (mode == KeyboardView.Mode.EN && composing.length() > 0) {
+// Direct typing: the typed word is already in the box.
+// Picking a candidate replaces it, then a space ends the
+// word. Only delete when the box really ends with the
+// tracked word, so a moved cursor never eats other text.
+if (editorEndsWith(ic, composing.toString())) {
+ic.deleteSurroundingTextInCodePoints(composing.length(), 0);
+}
+ic.commitText(text + " ", 1);
+} else {
 ic.commitText(text, 1);
+}
 if (chinese) {
 saveBoost(c.word);
 } else if (mode == KeyboardView.Mode.EN
@@ -905,16 +1579,8 @@ saveBoost(c.word);
 saveEnglishLearned(c.word);
 keyboard.afterLetter();
 }
-composing.setLength(0);
+resetComposingState();
 ic.finishComposingText();
-
-candidates = Collections.emptyList();
-associationMode = false;
-t9SyllableFilter = null;
-t9Confirmed.clear();
-keyboard.setT9SideOptions(null);
-keyboard.setComposingActive(false);
-if (pinyinLabel != null) pinyinLabel.setVisibility(View.GONE);
 if (panel == PANEL_CANDIDATES) showPanel(PANEL_NONE);
 refreshCandidateBar();
 }
@@ -926,8 +1592,9 @@ if (composing.length() == 0) {
 if (!associationMode) candidates = Collections.emptyList();
 t9SyllableFilter = null;
 t9Confirmed.clear();
+candidatesOwner = ownerKey();
 if (keyboard != null) {
-keyboard.setT9SideOptions(null);
+updateT9SideOptions();
 keyboard.setComposingActive(false);
 }
 refreshCandidateBar();
@@ -935,12 +1602,19 @@ return;
 }
 associationMode = false;
 KeyboardView.Mode mode = keyboard.getMode();
+if (mode == KeyboardView.Mode.T9) sanitizeT9Confirmed();
 int limit = Math.max(Prefs.candidateLimit(this), 200);
 String input = composing.toString();
 if (mode == KeyboardView.Mode.T9) {
 candidates = t9SyllableFilter != null
 ? dict.queryT9PinyinPrefix(input, t9SyllableFilter, limit)
 : dict.queryT9(input, limit);
+if (candidates.isEmpty() && t9SyllableFilter != null) {
+// Locked syllables with no matching word (e.g. a long
+// sentence) must not leave an empty/stale-looking bar:
+// fall back to the unfiltered candidates for the digits.
+candidates = dict.queryT9(input, limit);
+}
 } else if (mode == KeyboardView.Mode.EN_T9) {
 // 英文9键没有预测就只能出数字，所以不受「英文联想」开关影响；
 // 密码/邮箱等字段仍不预测
@@ -948,7 +1622,19 @@ candidates =!noPredictField
 ? english.queryT9(input, limit)
 : Collections.<Dict.Candidate>emptyList();
 } else if (mode == KeyboardView.Mode.EN) {
-candidates = englishCandidates(input, limit);
+// English 26-key is exact typing first, word picking second
+// (Bbb: typing "apk" must not offer "ask" as the top
+// candidate). The word being typed is therefore ALWAYS the
+// first candidate, in the case it was typed; completions and
+// corrections follow behind it for picking, and space / enter
+// / punctuation commit the typed word itself, never a
+// correction. (English T9 above stays prediction-first.)
+List<Dict.Candidate> withRaw = new ArrayList<>();
+withRaw.add(new Dict.Candidate(input, input.length(), 0));
+for (Dict.Candidate c : englishCandidates(input, limit)) {
+if (!c.word.equalsIgnoreCase(input)) withRaw.add(c);
+}
+candidates = withRaw;
 } else {
 String pinyin = input.replace("'", "");
 int shuangpin = Prefs.integer(this, Prefs.KEY_SHUANGPIN, 0);
@@ -995,53 +1681,125 @@ normalized.add(new Dict.Candidate(w, commit, c.consumed, c.score));
 }
 candidates = normalized;
 }
-// 九宫格/英文9键：未选定前不把候选词填入输入框，
- // 拼音显示在候选栏上方（讯飞式）
-if ((mode == KeyboardView.Mode.T9 || mode == KeyboardView.Mode.EN_T9)
-&& composing.length() > 0) {
+// 未选定前不把组合/候选填入输入框（中文九键/26键）：
+// 组合只存在于候选栏，选定后才上屏。英文26键是直输，
+// 字母已在输入框里，不能再清编辑器组合区。
+if (composing.length() > 0 && mode != KeyboardView.Mode.EN) {
 InputConnection ic = getCurrentInputConnection();
 if (ic != null) {
 ic.setComposingText("", 1);
 }
 }
-if (mode == KeyboardView.Mode.T9) {
-int used = 0;
-for (String syl : t9Confirmed) used += Dict.toT9(syl).length();
-String rest = used < input.length() ? input.substring(used) : "";
-keyboard.setT9SideOptions(rest.isEmpty()
-? dict.t9Syllables(input) : dict.t9Syllables(rest));
-}
+// Left column, candidates and pinyin row are computed in
+// this same pass from the same composition, for every
+// mode: non-T9 modes clear the column instead of leaving
+// the previous T9 composition's syllables behind.
+candidatesOwner = ownerKey();
+updateT9SideOptions();
 if (pinyinLabel != null) {
-if (mode == KeyboardView.Mode.T9 && composing.length() > 0) {
-StringBuilder py = new StringBuilder();
-for (String syl : t9Confirmed) {
-if (py.length() > 0) py.append('\'');
-py.append(syl);
-}
-int usedPy = 0;
-for (String syl : t9Confirmed) usedPy += Dict.toT9(syl).length();
-String restPy = "";
+// iFlytek shows the pinyin row for both nine-grid and
+// 26-key Chinese (Bbb's screenshots); English never does.
+// The row must describe the candidates actually shown:
+// deriving the T9 text from confirmed syllables plus the
+// best candidate double-counts the confirmed part and can
+// keep showing a previous composition's pinyin.
+boolean showRow = composing.length() > 0
+&& (mode == KeyboardView.Mode.T9
+        || mode == KeyboardView.Mode.ZH)
+&& Prefs.bool(this, Prefs.KEY_SHOW_PINYIN, true);
+if (showRow) {
+String pyText;
+if (mode == KeyboardView.Mode.T9) {
+pyText = "";
 if (!candidates.isEmpty()) {
-String wp = dict.pinyinOf(candidates.get(0).word);
-if (!wp.isEmpty()) restPy = wp;
+pyText = dict.pinyinOf(candidates.get(0).word);
 }
-if (restPy.isEmpty() && usedPy < composing.length()) {
-restPy = dict.t9PinyinDisplay(composing.substring(usedPy));
+if (pyText.isEmpty()) {
+pyText = dict.t9PinyinDisplay(composing.toString());
 }
-if (restPy.length() > 0) {
-if (py.length() > 0) py.append('\'');
-py.append(restPy);
-}
-String pyText = py.toString();
-pinyinLabel.setText(pyText.matches("[0-9']+") ? "" : pyText);
-pinyinLabel.setVisibility(View.VISIBLE);
+if (pyText.matches("[0-9']+")) pyText = "";
 } else {
+pyText = zhPinyinRowText(input);
+}
+pinyinLabel.setPinyin(pyText, Prefs.dark(this));
+pinyinLabel.setVisibility(
+        pyText.isEmpty() ? View.GONE : View.VISIBLE);
+pinyinLabel.invalidate();
+} else {
+pinyinLabel.clearPinyin();
 pinyinLabel.setVisibility(View.GONE);
 }
 }
 keyboard.setComposingActive(composing.length() > 0);
 refreshCandidateBar();
 if (panel == PANEL_CANDIDATES) fillPanel();
+}
+
+/**
+* Pinyin-row text for 26-key Chinese, iFlytek style: the row
+* shows what was typed, segmented. Full pinyin that matches
+* the best candidate exactly is segmented by that candidate's
+* syllables (nihao -> ni'hao); initials input is segmented
+* letter by letter (njbdjj -> n'j'b'd'j'j, as in Bbb's
+* screenshot); double-pinyin codes are segmented in pairs;
+* anything else (fuzzy input, partial syllable) shows the
+* typed letters as they are. Plain letters only, no tones.
+*/
+private String zhPinyinRowText(String input) {
+int shuangpin = Prefs.integer(this, Prefs.KEY_SHUANGPIN, 0);
+if (shuangpin != Shuangpin.OFF && input.indexOf('\'') < 0) {
+StringBuilder sb = new StringBuilder();
+for (int i = 0; i < input.length(); i += 2) {
+if (i > 0) sb.append('\'');
+sb.append(input, i, Math.min(i + 2, input.length()));
+}
+return sb.toString();
+}
+String joined = input.replace("'", "");
+if (!candidates.isEmpty()) {
+String candPy = dict.pinyinOf(candidates.get(0).word);
+if (!candPy.isEmpty()
+&& candPy.replace("'", "").equals(joined)) {
+return candPy;
+}
+}
+if (input.indexOf('\'') >= 0) return input;
+if (!candidates.isEmpty() && joined.length() > 1
+&& joined.length() == candidates.get(0).word.length()) {
+StringBuilder sb = new StringBuilder();
+for (int i = 0; i < joined.length(); i++) {
+if (i > 0) sb.append('\'');
+sb.append(joined.charAt(i));
+}
+return sb.toString();
+}
+return input;
+}
+
+/**
+* Confirmed syllables are only valid while they still match the
+* prefix of the current digit string. Deleting digits, segmenting
+* or switching modes can leave them pointing at a previous
+* composition; drop the ones that no longer fit.
+*/
+private void sanitizeT9Confirmed() {
+while (!t9Confirmed.isEmpty()) {
+String joined = String.join("", t9Confirmed);
+String code = Dict.toT9(joined);
+if (code.length() <= composing.length()
+&& composing.toString().startsWith(code)) {
+break;
+}
+t9Confirmed.remove(t9Confirmed.size() - 1);
+}
+if (t9SyllableFilter != null) {
+String code = Dict.toT9(t9SyllableFilter);
+if (code.length() > composing.length()
+|| !composing.toString().startsWith(code)) {
+t9SyllableFilter = t9Confirmed.isEmpty()
+? null : String.join("", t9Confirmed);
+}
+}
 }
 
 /**
@@ -1052,7 +1810,9 @@ private void segmentT9Composing(InputConnection ic) {
 if (keyboard.getMode() != KeyboardView.Mode.T9
 || composing.length() < 3) return;
 String digits = composing.toString();
-String syllable = t9SyllableFilter;
+sanitizeT9Confirmed();
+String syllable = !t9Confirmed.isEmpty() ? t9Confirmed.get(0)
+: t9SyllableFilter;
 if (syllable == null) {
 List<String> options = dict.t9Syllables(digits);
 for (String o: options) {
@@ -1074,7 +1834,16 @@ text = trad.convertToSimplified(text);
 ic.commitText(text, 1);
 saveBoost(first.get(0).word);
 composing.delete(0, segLen);
+// The segmented syllable is gone from the digit string; the
+// remaining confirmed syllables now prefix the remainder.
+if (!t9Confirmed.isEmpty()
+&& t9Confirmed.get(0).equals(syllable)) {
+t9Confirmed.remove(0);
+} else {
+t9Confirmed.clear();
+}
 t9SyllableFilter = null;
+candidatePage = 0;
 refreshCandidates();
 }
 
@@ -1115,14 +1884,25 @@ b.setTextColor(index == 0 && composing.length() > 0
 ? Prefs.accentColor(this)
 : (dark? 0xFFFFFFFF: 0xFF111111));
 float density = getResources().getDisplayMetrics().density;
-// 候选间隔 2 个字符宽：每个词左右各留 1 个字宽
-int pad = 20;
+// 候选间隔保持不变：每词左右各留 15dp（字号 20sp）
+int pad = 15;
 b.setPadding((int) (pad * density), 0, (int) (pad * density), 0);
 b.setMinWidth(0);
 b.setMinimumWidth(0);
 b.setMinHeight(0);
 b.setMinimumHeight(0);
-b.setOnClickListener(v -> pickCandidate(index));
+// Full bar height tap target: wrap-content height left
+// dead strips above/below the text inside the 40dp bar,
+// so taps slightly high or low on a candidate did
+// nothing (Bbb: 点了没有进入输入框). The expanded panel
+// overrides these params with its own fixed height.
+b.setLayoutParams(new LinearLayout.LayoutParams(
+ViewGroup.LayoutParams.WRAP_CONTENT,
+ViewGroup.LayoutParams.MATCH_PARENT));
+final String tappedWord = c.word;
+final String tappedCommit = c.commit;
+b.setOnClickListener(
+v -> pickCandidate(index, tappedWord, tappedCommit));
 return b;
 }
 
@@ -1145,44 +1925,81 @@ return b;
 
 private void refreshCandidateBar() {
 if (candidateRow == null || keyboard == null) return;
+if (refreshingBar) return;
+// Left-column stale check, same rule as the candidate list
+// below: if the syllable column was computed for another
+// composition/mode (mode switch, pick, clear, delete-to-
+// empty, view recreated), recompute it from the live
+// composition instead of painting the previous syllables.
+if (!sideOptionsOwner.equals(ownerKey())) {
+updateT9SideOptions();
+}
+// Defensive stale-candidate check: the list on screen must
+// belong to the composition being typed right now. If state
+// moved on without a recompute (view recreated, mode switched,
+// composition cleared by another path), recompute synchronously
+// instead of painting the previous composition's candidates.
+if (composing.length() == 0) {
+if (!candidates.isEmpty() && !associationMode) {
+candidates = Collections.emptyList();
+candidatesOwner = ownerKey();
+}
+} else if (!candidatesOwner.equals(ownerKey())) {
+// refreshCandidates stamps the new owner and repaints the bar.
+refreshCandidates();
+return;
+}
+refreshingBar = true;
+try {
 if (composing.length() == 0 && pinyinLabel != null) {
+pinyinLabel.clearPinyin();
 pinyinLabel.setVisibility(View.GONE);
 }
 boolean dark = Prefs.dark(this);
+// iFlytek-style toolbar row while a function panel
+// （编辑/剪贴板/常用语/键盘选择） is open: solid white
+// (dark theme: solid dark) instead of the candidate
+// bar's semi-transparent grey. The current panel's
+// icon gets a grey rounded highlight (see iconButton).
+if (candidateBarWrap != null) {
+boolean panelToolbar = panel == PANEL_EDIT
+|| panel == PANEL_CLIPBOARD
+|| panel == PANEL_PHRASES
+|| panel == PANEL_KEYBOARDS;
+candidateBarWrap.setBackgroundColor(panelToolbar
+? (dark ? 0xFF1C1C1E : 0xFFFFFFFF)
+: (dark ? 0xCC1C1C1E : 0xCCECECF0));
+}
 expandButton.setVisibility(candidates.size() > 3
 ? View.VISIBLE: View.INVISIBLE);
 expandUp = panel != PANEL_CANDIDATES;
 expandButton.invalidate();
 candidateRow.removeAllViews();
 
-if (Prefs.bool(this, Prefs.KEY_SHOW_PINYIN, false)
-&& composing.length() > 0
-&& keyboard.getMode() == KeyboardView.Mode.ZH) {
-TextView label = new TextView(this);
-label.setText(composing.toString());
-label.setTextSize(14);
-label.setTextColor(dark? 0xFFAAAAAA: 0xFF777777);
-float density = getResources().getDisplayMetrics().density;
-label.setPadding((int) (8 * density), 0, (int) (4 * density), 0);
-candidateRow.addView(label);
-}
+// No pinyin label inside the candidate bar: the pinyin
+// row above the bar (PinyinOverlayView) covers nine-grid
+// and 26-key Chinese, iFlytek style.
 
 if (candidates.isEmpty() && composing.length() == 0) {
 int screenW = getResources().getDisplayMetrics().widthPixels;
 float d = getResources().getDisplayMetrics().density;
-candidateRow.setMinimumWidth(screenW - (int) (84 * d));
+candidateRow.setMinimumWidth(screenW - (int) (72 * d));
 } else {
 candidateRow.setMinimumWidth(0);
 }
 if (candidates.isEmpty() && composing.length() == 0) {
 // icon toolbar above the keyboard （图标展示功能）
 candidateRow.addView(iconButton(ICON_KEYBOARD, "键盘选择", dark,
+panel == PANEL_KEYBOARDS,
 v -> togglePanel(PANEL_KEYBOARDS)));
 candidateRow.addView(iconButton(ICON_CLIPBOARD, "剪贴板", dark,
+panel == PANEL_CLIPBOARD,
 v -> togglePanel(PANEL_CLIPBOARD)));
 candidateRow.addView(iconButton(ICON_PHRASE, "常用语", dark,
+panel == PANEL_PHRASES,
 v -> togglePanel(PANEL_PHRASES)));
 candidateRow.addView(iconButton(ICON_EDIT, "编辑", dark,
+panel == PANEL_EDIT,
 v -> togglePanel(PANEL_EDIT)));
 
 } else {
@@ -1193,11 +2010,33 @@ label.setTextSize(12);
 label.setTextColor(dark? 0xFFAAAAAA: 0xFF777777);
 candidateRow.addView(label);
 }
-for (int i = 0; i < candidates.size(); i++) {
+// The fetch keeps up to 200 candidates so every homophone is
+// reachable in the expanded panel, but building 200 Buttons
+// (plus measuring them) on every keystroke stalls the main
+// thread and leaves stale frames on screen while typing fast.
+// The bar itself only needs the front of the list.
+int barLimit = Math.max(30,
+Math.min(Prefs.candidateLimit(this), 60));
+int shown = Math.min(candidates.size(), barLimit);
+for (int i = 0; i < shown; i++) {
 candidateRow.addView(candidateButton(candidates.get(i), i, dark));
 }
 }
 candidateScroll.scrollTo(0, 0);
+if (pinyinLabel != null) pinyinLabel.setScrollOffset(0f);
+// Force the whole bar (row, scroller, wrap, overlay label) to
+// relayout and redraw in the next frame; do not rely on
+// addView side effects alone.
+candidateRow.requestLayout();
+candidateRow.invalidate();
+candidateScroll.requestLayout();
+candidateScroll.invalidate();
+if (candidateBarWrap != null) candidateBarWrap.invalidate();
+if (pinyinLabel != null) pinyinLabel.invalidate();
+if (root != null) root.invalidate();
+} finally {
+refreshingBar = false;
+}
 }
 
 // ---- toolbar icons （输入法上方功能用图标展示）----
@@ -1212,7 +2051,7 @@ private static final int ICON_CHEVRON_DOWN = 6;
 
 /** One toolbar function shown as a drawn icon (no text label). */
 private View iconButton(final int icon, String description,
-boolean dark, View.OnClickListener l) {
+boolean dark, final boolean selected, View.OnClickListener l) {
 float density = getResources().getDisplayMetrics().density;
 final int color = dark? 0xFFFFFFFF: 0xFF333333;
 final String tradChar = Prefs.bool(this, Prefs.KEY_TRADITIONAL, false)
@@ -1221,8 +2060,27 @@ View v = new View(this) {
 @Override
 protected void onDraw(Canvas canvas) {
 super.onDraw(canvas);
+if (selected) {
+// iFlytek-style current-panel highlight: grey
+// rounded pill behind the icon. Icon size itself
+// is unchanged (test10 small size).
+Paint hl = new Paint(Paint.ANTI_ALIAS_FLAG);
+hl.setColor(dark ? 0xFF3A3A3C : 0xFFE4E4EA);
+float pw = Math.min(getWidth() - 16 * density,
+56 * density);
+float ph = Math.min(42 * density, getHeight() - 4 * density);
+float cx0 = getWidth() / 2f;
+float cy0 = getHeight() / 2f;
+canvas.drawRoundRect(new RectF(cx0 - pw / 2f,
+cy0 - ph / 2f, cx0 + pw / 2f, cy0 + ph / 2f),
+10 * density, 10 * density, hl);
+}
+// Icon size settled in the middle (Bbb: test8 ~22.5dp
+// widest was too big, test10 ~16.3dp too small):
+// half-size 8.76dp, widest icon (keyboard, 2.5r)
+// ~21.9dp across (Bbb asked 21.9). Touch target unchanged.
 drawToolIcon(canvas, icon, getWidth() / 2f, getHeight() / 2f,
-12 * density, color, tradChar);
+8.76f * density, color, tradChar);
 }
 };
 v.setLayoutParams(new LinearLayout.LayoutParams(
@@ -1236,10 +2094,13 @@ return v;
 private void drawToolIcon(Canvas canvas, int icon, float cx, float cy,
 float r, int color, String tradChar) {
 float density = getResources().getDisplayMetrics().density;
+// Fixed-size details scale with r (7.8dp now vs 9dp before),
+// so the smaller icons do not look disproportionately bold.
+float scale = r / (9f * density);
 Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 paint.setColor(color);
 paint.setStyle(Paint.Style.STROKE);
-paint.setStrokeWidth(1.8f * density);
+paint.setStrokeWidth(1.8f * density * scale);
 paint.setStrokeCap(Paint.Cap.ROUND);
 paint.setStrokeJoin(Paint.Join.ROUND);
 switch (icon) {
@@ -1252,12 +2113,12 @@ paint.setStyle(Paint.Style.FILL);
 for (int row = 0; row < 2; row++) {
 for (int col = 0; col < 4; col++) {
 canvas.drawCircle(cx + (col - 1.5f) * r * 0.55f,
-cy + (row - 0.5f) * r * 0.62f, 1.6f * density, paint);
+cy + (row - 0.5f) * r * 0.62f, 1.6f * density * scale, paint);
 }
 }
 canvas.drawRoundRect(new RectF(cx - r * 0.55f, cy + r * 0.42f,
-cx + r * 0.55f, cy + r * 0.42f + 2.6f * density),
-1.3f * density, 1.3f * density, paint);
+cx + r * 0.55f, cy + r * 0.42f + 2.6f * density * scale),
+1.3f * density * scale, 1.3f * density * scale, paint);
 break;
 }
 case ICON_CLIPBOARD: {
@@ -1308,24 +2169,25 @@ case ICON_TRAD: {
 // so the state is unambiguous
 boolean tradActive = "繁".equals(tradChar);
 String[] parts = {"简", "/", "繁"};
-float[] sizes = {tradActive? 13f: 19f, 13f, tradActive? 19f: 13f};
+float[] sizes = {(tradActive? 13f: 19f) * scale, 13f * scale,
+(tradActive? 19f: 13f) * scale};
 paint.setStyle(Paint.Style.FILL);
 paint.setTextAlign(Paint.Align.LEFT);
 float total = 0;
 float[] widths = new float[3];
 for (int i = 0; i < 3; i++) {
 paint.setTextSize(sizes[i] * density);
-paint.setFakeBoldText(sizes[i] > 15f);
+paint.setFakeBoldText(sizes[i] > 15f * scale);
 widths[i] = paint.measureText(parts[i]);
 total += widths[i];
 }
-paint.setTextSize(19 * density);
+paint.setTextSize(19 * density * scale);
 Paint.FontMetrics fm = paint.getFontMetrics();
 float ty = cy - (fm.ascent + fm.descent) / 2f;
 float x = cx - total / 2f;
 for (int i = 0; i < 3; i++) {
 paint.setTextSize(sizes[i] * density);
-paint.setFakeBoldText(sizes[i] > 15f);
+paint.setFakeBoldText(sizes[i] > 15f * scale);
 canvas.drawText(parts[i], x, ty, paint);
 x += widths[i];
 }
@@ -1446,7 +2308,7 @@ if (panelScroll == null) return;
 float density = getResources().getDisplayMetrics().density;
 if (which != PANEL_NONE) {
 // 面板占键盘位置、与键盘同高，总高度不变，不溢出到应用
-int kh = (int) (256 * density);
+int kh = (int) (264 * heightScale * density);
 panelScroll.setLayoutParams(new LinearLayout.LayoutParams(
 ViewGroup.LayoutParams.MATCH_PARENT, kh));
 if (keyboard != null) keyboard.setVisibility(View.GONE);
@@ -1561,7 +2423,7 @@ if (!row.isEmpty()) rows.add(row);
 
 int panelH = panelScroll != null? panelScroll.getHeight(): 0;
 int rowsPerPage = panelH > 0
-? Math.max(2, panelH / (int) (54 * density)): 4;
+? Math.max(2, panelH / (int) (66 * heightScale * density)): 4;
 int pages = Math.max(1, (rows.size() + rowsPerPage - 1) / rowsPerPage);
 if (candidatePage >= pages) candidatePage = pages - 1;
 if (candidatePage < 0) candidatePage = 0;
@@ -1580,13 +2442,13 @@ int len = displayWord(candidates.get(idx)).length();
 float w = len <= 1? 0.20f: len == 2? 0.25f: len == 3? 0.40f
 : len == 4? 0.50f: len == 5? 0.62f: len == 6? 0.75f: 0.90f;
 Button b = candidateButton(candidates.get(idx), idx, dark);
-b.setTextSize(19);
+b.setTextSize(18);
 b.setBackgroundColor(dark? 0xFF2C2C2E: 0xFFFFFFFF);
 b.setPadding((int) (4 * density), 0, (int) (4 * density), 0);
 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-0, (int) (48 * density), w);
-lp.setMargins((int) (3 * density), (int) (3 * density),
-(int) (3 * density), (int) (3 * density));
+0, (int) (58 * heightScale * density), w);
+lp.setMargins((int) (4 * density), (int) (4 * density),
+(int) (4 * density), (int) (4 * density));
 b.setLayoutParams(lp);
 rowView.addView(b);
 }
@@ -1612,7 +2474,7 @@ back.setBackgroundColor(0xFF2F6FDE);
 back.setTextColor(0xFFFFFFFF);
 for (Button b: new Button[]{up, down, back}) {
 b.setLayoutParams(new LinearLayout.LayoutParams(
-(int) (56 * density), (int) (52 * density)));
+(int) (56 * density), (int) (56 * density)));
 side.addView(b);
 }
 container.addView(side);
@@ -1716,11 +2578,14 @@ int style = 0; // 0 white, 1 grey, 2 blue
 if (c == 0 || c == 4) style = 1;
 if (label.equals("返回")) style = 2;
 if (label.startsWith("选择") && selectMode) style = 2;
-Button b = editKey(label, dark, style);
+View b = editKey(label, dark, style);
+// iFlytek edit keys fill the panel: 3 rows over the
+// 264dp panel height, even gaps, no dead grey strip
+// below (was 56dp keys leaving ~80dp empty).
 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-0, (int) (56 * density), weights[c]);
-lp.setMargins((int) (3 * density), (int) (3 * density),
-(int) (3 * density), (int) (3 * density));
+0, (int) (80 * heightScale * density), weights[c]);
+lp.setMargins((int) (4 * density), (int) (4 * density),
+(int) (4 * density), (int) (4 * density));
 b.setLayoutParams(lp);
 row.addView(b);
 }
@@ -1728,25 +2593,83 @@ panelInner.addView(row);
 }
 }
 
-private Button editKey(String label, boolean dark, int style) {
-Button b = new Button(this);
-b.setText(label);
-b.setTextSize(label.length() == 1 ? 24 : 17);
-b.setAllCaps(false);
+private View editKey(final String label, boolean dark, int style) {
 float density = getResources().getDisplayMetrics().density;
 android.graphics.drawable.GradientDrawable bg =
 new android.graphics.drawable.GradientDrawable();
-bg.setCornerRadius(8 * density);
+bg.setCornerRadius(10 * density);
+final int fg;
 if (style == 2) {
 bg.setColor(Prefs.accentColor(this));
-b.setTextColor(0xFFFFFFFF);
+fg = 0xFFFFFFFF;
 } else if (style == 1) {
-bg.setColor(dark ? 0xFF2C2C2E : 0xFFD8D8DE);
-b.setTextColor(dark ? 0xFFFFFFFF : 0xFF111111);
+bg.setColor(dark ? 0xFF2C2C2E : 0xFFD6D9E1);
+fg = dark ? 0xFFFFFFFF : 0xFF111111;
 } else {
 bg.setColor(dark ? 0xFF3A3A3C : 0xFFFFFFFF);
-b.setTextColor(dark ? 0xFFFFFFFF : 0xFF111111);
+fg = dark ? 0xFFFFFFFF : 0xFF111111;
 }
+// Arrow / delete keys are drawn, not font glyphs: the
+// \u2227 \u2228 glyphs render as thin Lambda/V letters on
+// device, iFlytek shows proper ^ / v chevrons.
+final boolean drawn = label.equals("\u2227") || label.equals("\u2228")
+|| label.equals("\u2039") || label.equals("\u203a")
+|| label.equals("\u232b");
+if (drawn) {
+View v = new View(this) {
+@Override
+protected void onDraw(Canvas canvas) {
+super.onDraw(canvas);
+float cx = getWidth() / 2f;
+float cy = getHeight() / 2f;
+Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+paint.setColor(fg);
+paint.setStyle(Paint.Style.STROKE);
+paint.setStrokeWidth(2.2f * density);
+paint.setStrokeCap(Paint.Cap.ROUND);
+paint.setStrokeJoin(Paint.Join.ROUND);
+float w = 11 * density;
+float h = 6.5f * density;
+if (label.equals("\u2227")) { // ^ chevron up
+canvas.drawLine(cx - w, cy + h, cx, cy - h, paint);
+canvas.drawLine(cx, cy - h, cx + w, cy + h, paint);
+} else if (label.equals("\u2228")) { // v chevron down
+canvas.drawLine(cx - w, cy - h, cx, cy + h, paint);
+canvas.drawLine(cx, cy + h, cx + w, cy - h, paint);
+} else if (label.equals("\u2039")) { // < chevron left
+canvas.drawLine(cx + h, cy - w, cx - h, cy, paint);
+canvas.drawLine(cx - h, cy, cx + h, cy + w, paint);
+} else if (label.equals("\u203a")) { // > chevron right
+canvas.drawLine(cx - h, cy - w, cx + h, cy, paint);
+canvas.drawLine(cx + h, cy, cx - h, cy + w, paint);
+} else { // backspace outline with x, iFlytek style
+float bw = 15 * density;
+float bh = 10.5f * density;
+android.graphics.Path path = new android.graphics.Path();
+path.moveTo(cx - bw, cy);
+path.lineTo(cx - bw + 7 * density, cy - bh);
+path.lineTo(cx + bw, cy - bh);
+path.lineTo(cx + bw, cy + bh);
+path.lineTo(cx - bw + 7 * density, cy + bh);
+path.close();
+canvas.drawPath(path, paint);
+float x = 4.5f * density;
+float xc = cx + 3.5f * density;
+canvas.drawLine(xc - x, cy - x, xc + x, cy + x, paint);
+canvas.drawLine(xc - x, cy + x, xc + x, cy - x, paint);
+}
+}
+};
+v.setBackground(bg);
+v.setContentDescription(label);
+v.setOnClickListener(view -> editAction(label));
+return v;
+}
+Button b = new Button(this);
+b.setText(label);
+b.setTextSize(19);
+b.setAllCaps(false);
+b.setTextColor(fg);
 b.setBackground(bg);
 b.setPadding(0, 0, 0, 0);
 b.setMinWidth(0);
@@ -1868,8 +2791,15 @@ sendDownUpKeyEvents(keyCode);
 }
 }
 
-// ---- root layout (wrap-content height, overlay follows) ----
-
+// ---- root layout (wrap-content height, overlays follow) ----
+//
+// Children, back to front:
+//   0 - tap-outside spacer (full screen)
+//   1 - keyboard root (candidate bar + panel/keyboard), bottom
+//   2 - pinyin row, floating directly above the root's top
+//       edge; outside the root layout, so it adds no IME
+//       height and never moves the keyboard (iFlytek style)
+//   3 - key preview bubble overlay (full screen)
 private static final class InputRootLayout extends FrameLayout {
 InputRootLayout(Context ctx) {
 super(ctx);
@@ -1888,6 +2818,11 @@ MeasureSpec.makeMeasureSpec(h, MeasureSpec.AT_MOST));
 if (getChildCount() > 2) {
 getChildAt(2).measure(
 MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
+MeasureSpec.makeMeasureSpec(h, MeasureSpec.AT_MOST));
+}
+if (getChildCount() > 3) {
+getChildAt(3).measure(
+MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
 MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY));
 }
 setMeasuredDimension(w, h);
@@ -1902,7 +2837,14 @@ View content = getChildAt(1);
 int ch = content.getMeasuredHeight();
 content.layout(0, h - ch, w, h);
 if (getChildCount() > 2) {
-getChildAt(2).layout(0, 0, w, h);
+View pinyinRow = getChildAt(2);
+if (pinyinRow.getVisibility() == View.VISIBLE) {
+int ph = pinyinRow.getMeasuredHeight();
+pinyinRow.layout(0, h - ch - ph, w, h - ch);
+}
+}
+if (getChildCount() > 3) {
+getChildAt(3).layout(0, 0, w, h);
 }
 }
 }

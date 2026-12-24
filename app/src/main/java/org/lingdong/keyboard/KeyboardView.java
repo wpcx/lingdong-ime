@@ -53,6 +53,7 @@ float x, y, w, h;
 boolean accent;
 boolean textLabel;
 boolean noBackground; // side punctuation column segment
+boolean selected;     // symbol tab / lock active state
 boolean t9Letters;    // nine-grid letter key, larger label
 String sublabel;   // small hint: T9 letters or long-press character
 String longCode;   // code fired on long press, or null
@@ -75,6 +76,11 @@ return this;
 
 Key noBackground() {
 noBackground = true;
+return this;
+}
+
+Key selected() {
+selected = true;
 return this;
 }
 
@@ -110,25 +116,31 @@ private java.util.List<String> t9SideOptions = null;
 private boolean composingActive = false;
 
 public void setT9SideOptions(java.util.List<String> options) {
-t9SideOptions = (options == null || options.isEmpty())? null: options;
-if (mode == Mode.T9) {
+// Always rebuild, whatever the current mode: clearing the
+// options while another keyboard is showing must not leave
+// the old syllables baked into the nine-grid rows, ready to
+// resurface when the user switches back to T9 (Bbb's
+// screenshot: xiao/xian left column over a zhi'hui'
+// composition). Copy the list so later mutation by the
+// caller cannot change what is on screen either.
+t9SideOptions = (options == null || options.isEmpty())
+? null : new ArrayList<>(options);
 buildRows();
 invalidate();
-}
 }
 
 public void setComposingActive(boolean active) {
 if (composingActive != active) {
 composingActive = active;
-if (mode == Mode.T9 || mode == Mode.EN_T9) {
 buildRows();
 invalidate();
-}
 }
 }
 private boolean caps = false;
 private boolean capsLock = false;
 private int symbolPage = 0;
+private int symbolTab = 1; // 0常用 1中文 2英文 3网址 4数学 5邮箱 6特殊
+private boolean symbolLocked = false;
 private boolean dark = false;
 private Key pressed;
 private Listener listener;
@@ -166,19 +178,42 @@ String[][] pairs = {
 for (String[] pair : pairs) LONG_PRESS.put(pair[0], pair[1]);
 }
 
-private static final String[][] SYMBOLS = {
-{"，", "。", "？", "！", "、", "；", "：", "…", "—", "·"},
-{"“", "”", "‘", "’", "《", "》", "〈", "〉", "（", "）"},
-{"【", "】", "〔", "〕", "「", "」", "『", "』", "％", "‰"},
-{"@", "#", "¥", "$", "€", "£", "%", "*", "+", "="},
-{"-", "_", "/", "\\", "|", "~", "^", "&", "<", ">"},
-{".", ",", "?", "!", ";", ":", "'", "\"", "(", ")"},
-{"[", "]", "{", "}", "`", "°", "℃", "§", "©", "®"},
-{"×", "÷", "±", "≈", "≠", "≤", "≥", "√", "∞", "π"},
-{"α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι", "κ"},
-{"λ", "μ", "ν", "ξ", "ρ", "σ", "τ", "υ", "φ", "χ"},
-{"ψ", "ω", "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧"},
-{"★", "☆", "●", "○", "■", "□", "▲", "△", "◆", "◇"},
+// Symbol panel (iFlytek-style tabs): 常用 / 中文 / 英文 / 网址 /
+// 数学 / 邮箱 / 特殊. Chinese tab is full-width punctuation,
+// English tab half-width; 常用 follows the current language.
+// No emoji tab, no links. Grid is 4 columns x 4 rows per page,
+// right rail: lock / page up / page down / blue 返回.
+private static final String[] SYMBOL_TABS =
+{"常用", "中文", "英文", "网址", "数学", "邮箱", "特殊"};
+private static final String[] SYMBOLS_COMMON_ZH =
+{"，", "。", "？", "！", "、", "；", "：", "“",
+ "”", "‘", "’", "《", "》", "（", "）", "…"};
+private static final String[] SYMBOLS_COMMON_EN =
+{",", ".", "?", "!", ":", ";", "~", "_",
+ "-", "\"", "'", "/", "@", "*", "+", "…"};
+private static final String[][] SYMBOL_PAGES = {
+null, // 常用 resolved by language
+{"，", "。", "？", "！", "、", "；", "：", "…",
+ "—", "·", "“", "”", "‘", "’", "《", "》",
+ "〈", "〉", "（", "）", "【", "】", "〔", "〕",
+ "「", "」", "『", "』", "％", "‰", "～", "＠"},
+{",", ".", "?", "!", ":", ";", "…", "~",
+ "_", "-", "\"", "'", "/", "@", "*", "+",
+ "(", ")", "[", "]", "{", "}", "<", ">",
+ "\\", "|", "^", "&", "`", "#", "$", "%"},
+{".com", ".cn", ".net", ".org", "www.", "http://", "https://", "/",
+ ":", "@", ".", "-", "_", "?", "=", "&",
+ "#", ".com.cn", ".edu", ".gov", ".io", ".me", ".tv", ".cc"},
+{"+", "-", "×", "÷", "=", "≠", "<", ">",
+ "≤", "≥", "%", "‰", "√", "π", "∞", "±",
+ "≈", "°", "℃", "α", "β", "γ", "θ", "λ",
+ "μ", "σ", "ω", "Δ", "Σ", "Ω", "∏", "∫"},
+{"@", ".com", ".cn", ".net", "163", "qq", "gmail", "sina",
+ "126", "outlook", "hotmail", "yahoo", "foxmail", ".", "_", "-"},
+{"¥", "$", "€", "£", "©", "®", "°", "℃",
+ "§", "★", "☆", "●", "○", "■", "□", "▲",
+ "△", "◆", "◇", "①", "②", "③", "④", "⑤",
+ "⑥", "⑦", "⑧", "⑨", "⑩", "※", "†", "‡"},
 };
 
 public KeyboardView(Context ctx) {
@@ -288,6 +323,15 @@ returnMode = m;
 }
 mode = m;
 pressed = null;
+// A mode switch always settles the old composition first
+// (ImeService.onKey), so no syllable options or composing
+// state may carry into the new keyboard. The service
+// recomputes the left column for the live composition
+// right after the switch (owner check in
+// refreshCandidateBar); clearing here means a stale column
+// can never be painted in between.
+t9SideOptions = null;
+composingActive = false;
 buildRows();
 requestLayout();
 invalidate();
@@ -312,6 +356,13 @@ invalidate();
 
 /** Returns true if the key was a mode/shift key handled internally. */
 public boolean handleInternal(String code) {
+if (code.startsWith("SYM_TAB:")) {
+symbolTab = Integer.parseInt(code.substring(8));
+symbolPage = 0;
+buildRows();
+invalidate();
+return true;
+}
 switch (code) {
 case "MODE_EN":
 if (mode == Mode.T9) zhReturnMode = Mode.T9;
@@ -325,26 +376,35 @@ enNumRow = true;
 setMode(Mode.EN);
 return true;
 case "MODE_ZH":
+enNumRow = false;
 // 切回中文形态以配置为准：九键配置回九键，26键配置回26键
 zhReturnMode = Prefs.integer(getContext(), Prefs.KEY_ZH_LAYOUT, 0) == 1
 ? Mode.T9: Mode.ZH;
 setMode(zhReturnMode);
 return true;
 case "MODE_ZH26":
+enNumRow = false;
 zhReturnMode = Mode.ZH;
 setMode(Mode.ZH);
 return true;
 case "MODE_T9":
+enNumRow = false;
 zhReturnMode = Mode.T9;
 setMode(Mode.T9);
 return true;
 case "MODE_EN_T9":
+enNumRow = false;
 setMode(Mode.EN_T9);
 return true;
 case "MODE_NUM":
 setMode(Mode.NUM);
 return true;
 case "MODE_SYM":
+// Default tab follows the current language: Chinese mode
+// opens the 中文 (full-width) tab, English mode the 英文
+// (half-width) tab, always on the first page.
+symbolTab = (mode == Mode.EN || mode == Mode.EN_T9) ? 2 : 1;
+symbolPage = 0;
 setMode(Mode.SYM);
 return true;
 case "MODE_BACK":
@@ -363,13 +423,47 @@ buildRows();
 invalidate();
 return true;
 case "SYM_PAGE":
-symbolPage = (symbolPage + 1) % 3;
+symbolPage = (symbolPage + 1) % symbolPageCount();
+buildRows();
+invalidate();
+return true;
+case "SYM_PREV":
+if (symbolPage > 0) symbolPage--;
+buildRows();
+invalidate();
+return true;
+case "SYM_NEXT":
+if (symbolPage < symbolPageCount() - 1) symbolPage++;
+buildRows();
+invalidate();
+return true;
+case "SYM_NONE":
+return true;
+case "SYM_LOCK":
+symbolLocked = !symbolLocked;
 buildRows();
 invalidate();
 return true;
 default:
 return false;
 }
+}
+
+private String[] symbolItems() {
+if (symbolTab == 0) {
+return (returnMode == Mode.EN || returnMode == Mode.EN_T9)
+? SYMBOLS_COMMON_EN : SYMBOLS_COMMON_ZH;
+}
+return SYMBOL_PAGES[symbolTab];
+}
+
+private int symbolPageCount() {
+return Math.max(1, (symbolItems().length + 15) / 16);
+}
+
+/** Symbol panel lock: locked = stay in panel after picking. */
+public boolean isSymbolLocked() {
+return symbolLocked;
 }
 
 /** After typing a letter in English mode, drop one-shot shift. */
@@ -501,32 +595,33 @@ rows.add(r4);
 }
 
 private void addNumberRows() {
+// iFlytek-style number pad (Bbb's screenshot, measured):
+// left symbol column + - / : @ (one tall column, 5 segments),
+// main 3x3 digits + bottom row punct/0/punct, right column
+// delete / space / enter / blue back. Punctuation follows the
+// language we came from: Chinese full-width, English half-width.
+boolean en = returnMode == Mode.EN || returnMode == Mode.EN_T9;
+for (String sym : new String[]{"+", "-", "/", ":", "@"}) {
+sideKeys.add(new Key(sym, "CHAR:" + sym).noBackground().textLabel());
+}
 String[][] grid = {
-{"1", "2", "3", "+", "⌫"},
-{"4", "5", "6", "-", "×"},
-{"7", "8", "9", "*", "÷"},
-{".", "0", "%", "=", "/"},
-{(returnMode == Mode.EN || returnMode == Mode.EN_T9)? "ABC": "中文", "空格",
- (returnMode == Mode.EN || returnMode == Mode.EN_T9)? ",": "，",
- (returnMode == Mode.EN || returnMode == Mode.EN_T9)? ".": "。", "ENTER"},
+{"1", "2", "3"},
+{"4", "5", "6"},
+{"7", "8", "9"},
+{en ? "," : "，", "0", en ? "." : "。"},
 };
-String[][] codes = {
-{"CHAR:1", "CHAR:2", "CHAR:3", "CHAR:+", "DEL"},
-{"CHAR:4", "CHAR:5", "CHAR:6", "CHAR:-", "CHAR:×"},
-{"CHAR:7", "CHAR:8", "CHAR:9", "CHAR:*", "CHAR:÷"},
-{"CHAR:.", "CHAR:0", "CHAR:%", "CHAR:=", "CHAR:/"},
-{"MODE_BACK", "SPACE",
- (returnMode == Mode.EN || returnMode == Mode.EN_T9)? "CHAR:,": "CHAR:，",
- (returnMode == Mode.EN || returnMode == Mode.EN_T9)? "CHAR:.": "CHAR:。", "ENTER"},
-};
-for (int r = 0; r < grid.length; r++) {
+String[] railLabels = {"⌫", "空格", "ENTER", "返回"};
+String[] railCodes = {"DEL", "SPACE", "ENTER", "MODE_BACK"};
+for (int r = 0; r < 4; r++) {
 List<Key> row = new ArrayList<>();
-for (int c = 0; c < grid[r].length; c++) {
-Key k = new Key(grid[r][c], codes[r][c]);
-if (c >= 3 || r == 4) k.accent();
-if (r == 4 && c <= 1) k.textLabel();
+for (int c = 0; c < 3; c++) {
+Key k = new Key(grid[r][c], "CHAR:" + grid[r][c]);
+if (r == 3 && c != 1) k.textLabel();
 row.add(k);
 }
+Key rail = new Key(railLabels[r], railCodes[r]).accent();
+if (r == 1 || r == 3) rail.textLabel();
+row.add(rail);
 rows.add(row);
 }
 }
@@ -604,32 +699,67 @@ rows.add(r4);
 }
 
 private void addSymbolRows() {
-int base = symbolPage * 4;
+// Tab row on top, then a 4x4 symbol grid with a right rail
+// (lock / page up / page down / blue 返回), iFlytek-style.
+List<Key> tabs = new ArrayList<>();
+for (int i = 0; i < SYMBOL_TABS.length; i++) {
+Key t = new Key(SYMBOL_TABS[i], "SYM_TAB:" + i).accent().textLabel();
+if (i == symbolTab) t.selected();
+tabs.add(t);
+}
+rows.add(tabs);
+String[] items = symbolItems();
+int base = symbolPage * 16;
+String[][] rail = {
+{symbolLocked ? "已锁" : "锁定", "SYM_LOCK"},
+{"^", "SYM_PREV"},
+{"v", "SYM_NEXT"},
+{"返回", "MODE_BACK"},
+};
 for (int r = 0; r < 4; r++) {
 List<Key> row = new ArrayList<>();
-for (String s: SYMBOLS[base + r]) {
-row.add(new Key(s, "CHAR:" + s));
+for (int c = 0; c < 4; c++) {
+int idx = base + r * 4 + c;
+if (idx < items.length) {
+row.add(new Key(items[idx], "CHAR:" + items[idx]).textLabel());
+} else {
+row.add(new Key("", "SYM_NONE").textLabel());
 }
+}
+Key railKey = new Key(rail[r][0], rail[r][1]).accent().textLabel();
+if (r == 0 && symbolLocked) railKey.selected();
+row.add(railKey);
 rows.add(row);
 }
-List<Key> r5 = new ArrayList<>();
-r5.add(new Key(returnMode == Mode.ZH || returnMode == Mode.T9? "中文": "ABC", "MODE_BACK").accent().textLabel());
-r5.add(new Key(symbolPage == 0? "更多": "返回", "SYM_PAGE").accent().textLabel());
-r5.add(new Key("空格", "SPACE").textLabel());
-r5.add(new Key("⌫", "DEL").accent());
-r5.add(new Key("ENTER", "ENTER").accent());
-rows.add(r5);
 }
 
 private float rowHeightPx() {
 float density = getResources().getDisplayMetrics().density;
-// 灵动版面向小屏：26 键行高降到 56dp（4 行共 224dp），
-// 九宫格 64dp，数字/符号 5 行 50dp；高度设置仍可整体缩放。
-float base;
-if (mode == Mode.T9 || mode == Mode.EN_T9) base = 64f;
-else if (mode == Mode.NUM || mode == Mode.SYM) base = 50f;
-else if (numberRow) base = 50f;
-else base = 56f;
+// Row pitch: iFlytek screenshots measured 57dp pitch / 52dp
+// keys / 5dp gaps (test6). Bbb then asked twice for a taller
+// keyboard with bigger gaps between keys to cut mis-touches
+// (test7: 62dp pitch / 8dp gap; test8: one step taller
+// again): pitch was 67dp / keys area 268dp. test16 lowered
+// the candidate bar 60 -> 48dp and gave the 12dp to the
+// keys: pitch 70dp. test17 lowered the bar 48 -> 40dp
+// (text back to 20sp) and gave the 8dp to the keys:
+// pitch 72dp, 9dp gap, keys 63dp tall, keys area
+// 4 x 72 = 288dp, total height unchanged. Symbol panel has an extra tab
+// row and a 5th (number) row likewise, so their pitch is
+// smaller to keep total height near the 4-row board.
+// Height setting still scales all; the middle setting is this.
+// Pitch comes from the ACTUAL row count, never from the
+// numberRow/enNumRow flags: enNumRow stays set after the
+// ab English layout, so flag-based pitch made every 4-row
+// board switched to afterwards 4 x 57.6 = 230dp tall
+// instead of 288dp (Bbb: 切换一次带数字的26键后变矮了).
+// Keys area is always 264dp: 4 rows -> 66dp pitch
+// (57dp keys, 9dp gap), 5 rows (number row / symbol
+// tabs) -> 52.8dp pitch. test19 lowered the total
+// 328 -> 304dp (Bbb: the height bug had masked the
+// earlier raises, so it had crept too tall).
+int n = Math.max(1, rows.size());
+float base = 264f / n;
 base *= heightScale;
 return base * density;
 }
@@ -643,8 +773,13 @@ setMeasuredDimension(w, h);
 
 private void layoutKeys() {
 float density = getResources().getDisplayMetrics().density;
-float gap = 4f * density;
-float pad = 4f * density;
+// Gap 9dp (5dp iFlytek-measured -> 8dp test7 -> 9dp test8)
+// for fewer mis-touches; side margin 6dp, top/bottom margin
+// 4dp so the first/last key rows sit symmetric inside the
+// measured height.
+float gap = 9f * density;
+float pad = 6f * density;
+float padY = 4f * density;
 float rowH = rowHeightPx();
 float fullW = getWidth() - pad * 2;
 float availW = oneHanded == 0? fullW: fullW * 0.82f;
@@ -657,19 +792,24 @@ for (Key k: row) totalWeight += weightOf(k);
 // same 10-unit grid as the first row: reserve one extra unit so the
 // half-key indent on each side cannot push the last key off-screen.
 boolean indentRow = (mode == Mode.ZH || mode == Mode.EN)
-&& r == ((numberRow || enNumRow)? 2: 1);
+&& r == rows.size() - 3;
 if (indentRow) totalWeight += 1f;
-if (mode == Mode.T9 || mode == Mode.EN_T9) totalWeight += 0.62f; // side column
-float unit = (availW - gap * (row.size() - 1)) / totalWeight;
+boolean hasSide = mode == Mode.T9 || mode == Mode.EN_T9
+|| mode == Mode.NUM;
+if (hasSide) totalWeight += 0.98f; // side column
+// Rows with a side column also have the gap between it and
+// the first key; without it the row overflowed by one gap.
+float gaps = gap * (row.size() - 1) + (hasSide ? gap : 0f);
+float unit = (availW - gaps) / totalWeight;
 float x = pad + offsetX;
-if (mode == Mode.T9 || mode == Mode.EN_T9) {
-// left column (syllables/punctuation) + 4 columns of keys
-float sideW = unit * 0.62f;
+if (hasSide) {
+// left column (syllables/punctuation/symbols) + 4 columns
+float sideW = unit * 0.98f;
 float segH = (rowH * rows.size() - gap) / sideKeys.size();
 for (int i = 0; i < sideKeys.size(); i++) {
 Key sk = sideKeys.get(i);
 sk.x = x;
-sk.y = pad + i * segH;
+sk.y = padY + i * segH;
 sk.w = sideW;
 sk.h = segH;
 }
@@ -680,16 +820,27 @@ for (Key k: row) {
 k.w = unit * weightOf(k);
 k.h = rowH - gap;
 k.x = x;
-k.y = pad + r * rowH;
+k.y = padY + r * rowH;
 x += k.w + gap;
 }
 }
 }
 
 private float weightOf(Key k) {
-// Number pad is a strict grid: every key the same width so
-// columns line up across rows (bottom space key spans wider).
-if (mode == Mode.NUM) return "SPACE".equals(k.code)? 1.6f: 1f;
+// Number pad measured like T9: side 51.5dp, digit keys 75.5dp,
+// right rail 50.5dp on a 360dp screen -> weights 0.98/1.35/0.9
+// (side weight is added in layoutKeys).
+if (mode == Mode.NUM) {
+switch (k.code) {
+case "DEL":
+case "SPACE":
+case "ENTER":
+case "MODE_BACK":
+return 0.9f;   // right rail
+default:
+return 1.35f;  // digit grid + bottom punctuation
+}
+}
 if (mode == Mode.T9 || mode == Mode.EN_T9) {
 if ("中/英".equals(k.label) || "符".equals(k.label)
 || "SPACE".equals(k.code)) return 1.35f;
@@ -703,31 +854,43 @@ case "MODE_EN_NUM":
 case "MODE_NUM":
 case "ENTER":
 case "CLEAR_COMPOSING":
-return 1f;   // right-hand column
+return 0.9f; // right-hand column (measured 50.5dp vs 75.5dp grid)
 default:
 return 1.35f; // letter grid, ，, 空格, 。
 }
 }
+if (mode == Mode.SYM) {
+// tabs share the width evenly; symbol cells wider than rail
+if (k.code.startsWith("SYM_TAB:")) return 1f;
+switch (k.code) {
+case "SYM_LOCK":
+case "SYM_PREV":
+case "SYM_NEXT":
+case "MODE_BACK":
+return 1f;   // right rail
+default:
+return 1.35f; // symbol grid
+}
+}
 if (mode == Mode.EN && enNumRow) {
 switch (k.code) {
-case "SPACE": return 3.0f;
+case "SPACE": return 2.6f;
 case "ENTER": return 1.5f;
 case "MODE_ZH": return 1.5f;
 case "MODE_NUM":
-case "MODE_SYM": return 1.0f;
+case "MODE_SYM": return 1.3f;
 case "DEL":
-case "SHIFT": return 1.4f;
+case "SHIFT": return 1.5f;
 default: return 1.0f;
 }
 }
 switch (k.code) {
 case "SPACE":
-return 3.2f;
+return 2.6f;
 case "DEL":
 case "SHIFT":
-return 1.4f;
+case "CHAR:'": // zh third-row left key, same width as shift/ab
 case "ENTER":
-return mode == Mode.SYM? 1.4f: 1.5f;
 case "MODE_EN":
 case "MODE_ZH":
 case "MODE_T9":
@@ -735,7 +898,7 @@ case "MODE_NUM":
 case "MODE_SYM":
 case "MODE_BACK":
 case "SYM_PAGE":
-return 1.3f;
+return 1.5f;
 default:
 return 1f;
 }
@@ -779,7 +942,8 @@ canvas.drawRect(0, 0, stripW, getHeight(), paint);
 }
 }
 RectF rect = new RectF();
-if (mode == Mode.T9 && !sideKeys.isEmpty()) {
+if ((mode == Mode.T9 || mode == Mode.EN_T9 || mode == Mode.NUM)
+&& !sideKeys.isEmpty()) {
 // one tall rounded key behind the punctuation segments
 Key first = sideKeys.get(0);
 Key last = sideKeys.get(sideKeys.size() - 1);
@@ -792,7 +956,7 @@ for (Key k: allKeys) {
 if (!k.noBackground) {
 rect.set(k.x, k.y, k.x + k.w, k.y + k.h);
 paint.setStyle(Paint.Style.FILL);
-paint.setColor(k == pressed? pressedBg: ("返回".equals(k.label) && mode == Mode.EN ? 0xFF5B8DEF : (k.accent? accentBg: keyBg)));
+paint.setColor(k == pressed || k.selected? pressedBg: ("返回".equals(k.label) && (mode == Mode.EN || mode == Mode.SYM || mode == Mode.NUM) ? 0xFF5B8DEF : (k.accent? accentBg: keyBg)));
 canvas.drawRoundRect(rect, 8f * density, 8f * density, paint);
 } else if (k == pressed) {
 rect.set(k.x, k.y, k.x + k.w, k.y + k.h);
@@ -829,7 +993,7 @@ drawZhEnLabel(canvas, k, cx, cy, scale);
 return;
 }
 paint.setStyle(Paint.Style.FILL);
-paint.setColor((k == pressed && scale == 1f) || ("返回".equals(k.label) && mode == Mode.EN) ? 0xFFFFFFFF: textColor());
+paint.setColor((k == pressed && scale == 1f) || k.selected || ("返回".equals(k.label) && (mode == Mode.EN || mode == Mode.SYM || mode == Mode.NUM)) ? 0xFFFFFFFF: textColor());
 paint.setTextAlign(Paint.Align.CENTER);
 if (scale == 1f && k.sublabel != null && longPressEnabled
 && (mode == Mode.ZH || mode == Mode.EN)) {
@@ -846,7 +1010,7 @@ paint.setColor(k == pressed? 0xFFFFFFFF: textColor());
 // Single letters/digits/symbols: 23. All function/text labels
 // (123, 中/英, 空格, 符, bottom punctuation, 中文/ABC, 更多/返回):
 // one unified 18 so the bottom row looks consistent.
-float size = (k.t9Letters? 21f: k.textLabel? 18f: 23f) * scale;
+float size = (k.t9Letters? 21f: k.textLabel? (k.label.length() >= 6? 13f: k.label.length() >= 4? 15f: 18f): 23f) * scale;
 paint.setTextSize(size * density);
 Paint.FontMetrics fm = paint.getFontMetrics();
 float ty = cy - (fm.ascent + fm.descent) / 2f;

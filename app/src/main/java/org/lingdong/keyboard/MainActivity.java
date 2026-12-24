@@ -100,9 +100,10 @@ public final class MainActivity extends Activity {
         root.addView(switchRow("模糊音：r ↔ l", Prefs.KEY_FUZZY_RL, false));
         root.addView(switchRow("模糊音：前后鼻音 an/ang、en/eng、in/ing",
                 Prefs.KEY_FUZZY_NASAL, false));
-        root.addView(switchRow("繁体输出（候选栏「简/繁」也可切换）",
+        root.addView(switchRow("繁体输出",
                 Prefs.KEY_TRADITIONAL, false));
-        root.addView(switchRow("候选栏显示拼音", Prefs.KEY_SHOW_PINYIN, false));
+        root.addView(switchRow("显示拼音行（候选栏上方，九键/26键）",
+                Prefs.KEY_SHOW_PINYIN, true));
         root.addView(body("候选词个数（默认 15，可填 1–999 任意数字）"));
         LinearLayout candRow = new LinearLayout(this);
         candRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -258,18 +259,18 @@ public final class MainActivity extends Activity {
                 "中文 26 键：全拼输入，空格选第一个候选，支持连续拼音整句、"
                         + "简拼（如 nh → 你好），' 键可分词（如 xi'an）。\n"
                         + "九宫格：按数字键输入拼音所在键，候选自动匹配；英文9键同理匹配英文词；"
-                        + "工具栏「九宫 / 26键」随时切换。\n"
+                        + "键盘上方图标里可切换键盘形态。\n"
                         + "双拼：在设置中开启小鹤或自然码后，每字两键。\n"
                         + "英文：打字时上方给出联想和纠错候选，空格确认整词。\n"
-                        + "键盘上方图标：键盘选择 / 剪贴板 / 常用语 / 编辑 / 简繁，右侧小箭头收起键盘。\n"
-                        + "编辑面板：移动光标、选字、全选、复制、剪切、粘贴、撤销。\n"
+                        + "键盘上方图标：键盘选择 / 剪贴板 / 常用语 / 编辑，右侧小箭头收起键盘。\n"
+                        + "编辑面板：移动光标、选择、全选、复制、剪切、粘贴。\n"
                         + "小技巧：滑动空格键移动光标；删除键左滑删词、长按连删；"
                         + "字母键长按出数字和符号（键面右上角有提示）。\n"
-                        + "数字键进入数字键盘（带运算符号），「符」进入符号面板，共三页。\n"
-                        + "选词后拼音自动清空，候选栏默认不显示拼音。"));
+                        + "数字键进入数字键盘（带运算符号），「符」进入符号面板，按中文/英文分标签页。\n"
+                        + "选词后拼音自动清空；拼音行显示在候选栏上方，可在设置中关闭。"));
 
         root.addView(title("关于"));
-        root.addView(body("版本 1.1.8\n"
+        root.addView(body("版本 1.1.9\n"
                 + "本应用不申请联网权限，词库打包在应用内，输入内容只保存在本机。\n"
                 + "中文词库来自开源项目雾凇拼音（rime-ice）的基础词库与通用规范汉字表，"
                 + "按 GNU 通用公共许可证第 3 版（GPL-3.0）使用。\n"

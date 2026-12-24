@@ -58,6 +58,7 @@ public final class Dict {
     private String[] pinyin = new String[0];   // joined, no apostrophes
     private String[] words = new String[0];
     private int[] weights = new int[0];
+    private float[] logWeights = new float[0];
     private String[] initials = new String[0];
     private String[] t9 = new String[0];        // T9 digit code of pinyin
     private Integer[] byT9 = new Integer[0];    // indices sorted by T9 code
@@ -65,6 +66,10 @@ public final class Dict {
     private final Map<String, List<Integer>> byInitialsT9Exact = new HashMap<>();
     private final Map<String, List<Integer>> byFirstChar = new HashMap<>();
     private final Map<String, Integer> bestByT9 = new HashMap<>();
+    // top-3 entries per short T9 code (<=4 digits, one syllable):
+    // beam segmentation must see homophones （吧 vs 把）, not only
+    // the single heaviest entry per digit substring.
+    private final Map<String, int[]> topByT9Short = new HashMap<>();
     private final Map<String, Integer> bestByInitialsT9 = new HashMap<>();
     private final Map<String, String> charPinyin = new HashMap<>();
     private final Map<String, Integer> bigram = new HashMap<>();
@@ -98,10 +103,10 @@ public final class Dict {
     }
 
     public synchronized void load(Context ctx) {
-        try {
-            load(ctx.getAssets().open("dict.txt"));
-        } catch (Exception e) {
-        }
+        // Collocation tables first: t9Ready flips true inside the
+        // dictionary load, and sentence segmentation reads these
+        // maps from the main thread. Loading them afterwards left
+        // a window of concurrent HashMap read/write.
         try (BufferedReader br = new BufferedReader(new InputStreamReader(
                 ctx.getAssets().open("bigram.txt"), StandardCharsets.UTF_8))) {
             String line;
@@ -124,6 +129,10 @@ public final class Dict {
                             Integer.parseInt(parts[3]));
                 }
             }
+        } catch (Exception e) {
+        }
+        try {
+            load(ctx.getAssets().open("dict.txt"));
         } catch (Exception e) {
         }
     }
@@ -177,7 +186,11 @@ public final class Dict {
         words = wd.toArray(new String[0]);
         initials = ini.toArray(new String[0]);
         weights = new int[wt.size()];
-        for (int i = 0; i < wt.size(); i++) weights[i] = wt.get(i);
+        logWeights = new float[wt.size()];
+        for (int i = 0; i < wt.size(); i++) {
+            weights[i] = wt.get(i);
+            logWeights[i] = (float) Math.log(weights[i] + 1.0);
+        }
 
         // 26-key pinyin is usable from here; T9, initials and association indexes
         // are built afterwards in the same background thread so the
@@ -210,6 +223,20 @@ public final class Dict {
             Integer best = bestByT9.get(t9[i]);
             if (best == null || weights[i] > weights[best]) {
                 bestByT9.put(t9[i], i);
+            }
+            if (t9[i].length() <= 4) {
+                int[] top = topByT9Short.get(t9[i]);
+                if (top == null) {
+                    top = new int[]{-1, -1, -1};
+                    topByT9Short.put(t9[i], top);
+                }
+                for (int k = 0; k < 3; k++) {
+                    if (top[k] < 0 || weights[i] > weights[top[k]]) {
+                        System.arraycopy(top, k, top, k + 1, 2 - k);
+                        top[k] = i;
+                        break;
+                    }
+                }
             }
             if (words[i].length() > 1) {
                 addToIndex(byInitialsExact, initials[i], i);
@@ -260,10 +287,24 @@ public final class Dict {
     }
 
     private double scoreOf(int idx) {
-        double s = Math.log(weights[idx] + 1.0);
-        Integer b = boost.get(words[idx]);
-        if (b != null) s += Math.min(b, 50) * 0.35;
+        // Called for every prefix-scan hit (tens of thousands for a
+        // one/two-digit T9 input): keep it allocation- and log-free
+        // so a keystroke cannot stall the main thread and leave a
+        // stale candidate frame on screen.
+        double s = idx < logWeights.length ? logWeights[idx]
+                : Math.log(weights[idx] + 1.0);
+        if (!boost.isEmpty()) {
+            Integer b = boost.get(words[idx]);
+            if (b != null) s += Math.min(b, 50) * 0.35;
+        }
         return s;
+    }
+
+    /** True if a candidate with this score would enter the queue. */
+    private static boolean wouldEnter(PriorityQueue<Candidate> q,
+                                      double score, int limit) {
+        return q.size() < limit
+                || (limit > 0 && score > q.peek().score);
     }
 
     /** first index with pinyin >= key */
@@ -315,11 +356,15 @@ public final class Dict {
         for (int i = start; i < pinyin.length && pinyin[i].startsWith(input); i++) {
             double s = scoreOf(i);
             if (pinyin[i].length() == input.length()) {
-                offer(exact, new Candidate(words[i], input.length(), s + 3.0), limit);
+                if (wouldEnter(exact, s + 3.0, limit)) {
+                    offer(exact, new Candidate(words[i], input.length(), s + 3.0), limit);
+                }
             } else {
                 // prefer shorter completions slightly
                 double ps = s - (pinyin[i].length() - input.length()) * 0.12;
-                offer(prefix, new Candidate(words[i], input.length(), ps, 2), limit);
+                if (wouldEnter(prefix, ps, limit)) {
+                    offer(prefix, new Candidate(words[i], input.length(), ps, 2), limit);
+                }
             }
         }
         drain(exact, out, seen);
@@ -327,7 +372,9 @@ public final class Dict {
         // 4) initials (jianpin) matches, e.g. "nh" -> ni hao
         if (input.length() >= 2 && out.size() < limit) {
             PriorityQueue<Candidate> ini = topQueue(limit);
-            List<Integer> hits = byInitialsExact.get(input);
+            // byInitialsExact is filled by the load thread; only
+            // read it once the secondary indexes are complete.
+            List<Integer> hits = t9Ready ? byInitialsExact.get(input) : null;
             if (hits != null) {
                 for (int i : hits) {
                     offer(ini, new Candidate(words[i], input.length(),
@@ -581,9 +628,11 @@ public final class Dict {
                 // They stay in the list, reachable by expanding;
                 // locking a syllable still lists every homophone.
                 if (weights[i] >= 500 || boost.containsKey(words[i])) {
-                    offer(exact, new Candidate(words[i], digits.length(),
-                            s + 3.0), limit);
-                } else {
+                    if (wouldEnter(exact, s + 3.0, limit)) {
+                        offer(exact, new Candidate(words[i], digits.length(),
+                                s + 3.0), limit);
+                    }
+                } else if (wouldEnter(exactLow, s + 3.0, limit)) {
                     offer(exactLow, new Candidate(words[i], digits.length(),
                             s + 3.0), limit);
                 }
@@ -591,13 +640,31 @@ public final class Dict {
                 double ps = s - (code.length() - digits.length()) * 0.30;
                 int longWord = words[i].length() - (digits.length() / 2 + 2);
                 if (longWord > 0) ps -= longWord * 0.8;
-                offer(prefix, new Candidate(words[i], digits.length(), ps, 2), limit);
+                if (wouldEnter(prefix, ps, limit)) {
+                    offer(prefix, new Candidate(words[i], digits.length(), ps, 2), limit);
+                }
             }
         }
 
         if (digits.length() >= 4 && !hasExactWord) {
+            // Initials-assembled sentences (one digit per
+            // syllable initial) are only a fallback for pure
+            // jianpin input. On short input with strong real
+            // prefix words they are pure noise jumping the
+            // queue: 94269 (xianz, wanting 现在) offered
+            // 只会并没有 / 中关村没有 ahead of 消息/现在
+            // (Bbb: 九键乱窜). Exact-syllable segmentation
+            // stays; initials assembly needs a longer input
+            // or no strong prefix candidate to compete with.
+            double prefixTop = -1e9;
+            for (Candidate c : prefix) {
+                if (c.score > prefixTop) prefixTop = c.score;
+            }
+            boolean allowInitials = digits.length() >= 7
+                    || prefixTop < 10.0;
             int sentenceCount = 0;
-            for (Candidate sentence : segmentT9Top(digits, 16)) {
+            for (Candidate sentence
+                    : segmentT9Top(digits, 16, allowInitials)) {
                 if (sentenceCount >= 3) break;
                 if (seen.add(sentence.word)) {
                     out.add(sentence);
@@ -659,9 +726,9 @@ public final class Dict {
                 if (a.length() != b.length()) {
                     return Integer.compare(b.length(), a.length());
                 }
-                int wa = syllableWeights.containsKey(a)
+                int wa = t9Ready && syllableWeights.containsKey(a)
                         ? syllableWeights.get(a) : 0;
-                int wb = syllableWeights.containsKey(b)
+                int wb = t9Ready && syllableWeights.containsKey(b)
                         ? syllableWeights.get(b) : 0;
                 return Integer.compare(wb, wa);
             }
@@ -676,7 +743,7 @@ public final class Dict {
                 }
             }
         }
-        return out.size() > 8 ? out.subList(0, 8) : out;
+        return out.size() > 5 ? out.subList(0, 5) : out;
     }
 
     /** T9 candidates whose pinyin starts with the confirmed syllables. */
@@ -702,9 +769,54 @@ public final class Dict {
         return out;
     }
 
+    /**
+     * Pinyin for display is always plain letters plus the '
+     * segment separator - never tone marks (Bbb: 拼音不用加声调
+     * 符号). The bundled dictionary is already plain a-z, so
+     * this is a defensive strip for any future data source:
+     * toned vowels collapse to their base letter, ü to v
+     * (the dictionary convention, e.g. nv for 女).
+     */
+    public static String plainPinyin(String s) {
+        if (s == null) return "";
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case 'ā': case 'á': case 'ǎ': case 'à': case 'Ā':
+                case 'Á': case 'Ǎ': case 'À': sb.append('a'); break;
+                case 'ē': case 'é': case 'ě': case 'è': case 'Ē':
+                case 'É': case 'Ě': case 'È': sb.append('e'); break;
+                case 'ī': case 'í': case 'ǐ': case 'ì': case 'Ī':
+                case 'Í': case 'Ǐ': case 'Ì': sb.append('i'); break;
+                case 'ō': case 'ó': case 'ǒ': case 'ò': case 'Ō':
+                case 'Ó': case 'Ǒ': case 'Ò': sb.append('o'); break;
+                case 'ū': case 'ú': case 'ǔ': case 'ù': case 'Ū':
+                case 'Ú': case 'Ǔ': case 'Ù': sb.append('u'); break;
+                case 'ǖ': case 'ǘ': case 'ǚ': case 'ǜ': case 'ü':
+                case 'Ǖ': case 'Ǘ': case 'Ǚ': case 'Ǜ': case 'Ü':
+                    sb.append('v'); break;
+                default: sb.append(c); break;
+            }
+        }
+        return sb.toString();
+    }
+
+    /** True if s is non-empty plain a-z pinyin letters. */
+    private static boolean isPlainLetters(String s) {
+        if (s == null || s.isEmpty()) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 'a' || c > 'z') return false;
+        }
+        return true;
+    }
+
     /** Pinyin of a word or phrase, for display above candidates. */
     public String pinyinOf(String word) {
-        if (word == null || word.isEmpty()) return "";
+        // byFirstChar/charPinyin are built by the load thread;
+        // reading them mid-build is concurrent HashMap access.
+        if (word == null || word.isEmpty() || !t9Ready) return "";
         StringBuilder sb = new StringBuilder();
         int pos = 0;
         while (pos < word.length()) {
@@ -713,7 +825,13 @@ public final class Dict {
             List<Integer> pool = byFirstChar.get(word.substring(pos, pos + 1));
             if (pool != null) {
                 for (int i : pool) {
+                    // The extended dictionary's entries carry
+                    // "100" in the pinyin column (no real
+                    // pinyin); longest-match must not pick
+                    // them or the pinyin row shows e.g.
+                    // 100'men'yi'qi for 明天我们一起.
                     if (words[i].length() > bestLen
+                            && isPlainLetters(pinyin[i])
                             && word.startsWith(words[i], pos)) {
                         bestPy = pinyin[i];
                         bestLen = words[i].length();
@@ -722,13 +840,14 @@ public final class Dict {
             }
             if (bestPy == null) {
                 bestPy = charPinyin.get(word.substring(pos, pos + 1));
-                if (bestPy == null) break;
+                if (bestPy == null || !isPlainLetters(bestPy)) break;
                 bestLen = 1;
             }
             sb.append(segmentLetters(bestPy)).append('\'');
             pos += bestLen;
         }
-        return pos == word.length() ? sb.substring(0, sb.length() - 1) : "";
+        return pos == word.length()
+                ? plainPinyin(sb.substring(0, sb.length() - 1)) : "";
     }
 
     /** Split a pinyin string into syllables with apostrophes. */
@@ -762,6 +881,11 @@ public final class Dict {
     /** Segmented pinyin for display, e.g. 7487832 -> shu'ru'fa. */
     public String t9PinyinDisplay(String digits) {
         if (digits == null || digits.isEmpty()) return "";
+        // syllableWeights is filled by the load thread; reading
+        // it mid-build is concurrent HashMap access. Returning
+        // the digits makes the service hide the pinyin row
+        // until the indexes are ready.
+        if (!t9Ready) return digits;
         int n = digits.length();
         double[] dp = new double[n + 1];
         int[] prev = new int[n + 1];
@@ -787,7 +911,9 @@ public final class Dict {
         }
         if (dp[n] <= -1e17) return digits;
         ArrayList<String> parts = new ArrayList<>();
-        for (int pos = n; pos > 0; pos = prev[pos]) parts.add(pick[pos]);
+        for (int pos = n; pos > 0; pos = prev[pos]) {
+            parts.add(plainPinyin(pick[pos]));
+        }
         StringBuilder sb = new StringBuilder();
         for (int i = parts.size() - 1; i >= 0; i--) {
             if (sb.length() > 0) sb.append('\'');
@@ -861,7 +987,8 @@ public final class Dict {
                 : null;
     }
 
-    private List<Candidate> segmentT9Top(String digits, int topK) {
+    private List<Candidate> segmentT9Top(String digits, int topK,
+                                         boolean allowInitials) {
         // Exact syllable segmentation first. Initials-based segments
         // (e.g. 结构+失调 for 5478, 或+有很多 for 486943) are only a
         // fallback for pure jianpin input that cannot be segmented
@@ -869,6 +996,7 @@ public final class Dict {
         // filled candidate slots 2-3 with unrelated glued phrases.
         List<Candidate> exact = segmentT9Beam(digits, topK, false);
         if (!exact.isEmpty()) return exact;
+        if (!allowInitials) return exact;
         return segmentT9Beam(digits, topK, true);
     }
 
@@ -885,7 +1013,20 @@ public final class Dict {
             int maxLen = Math.min(n, i + 12);
             for (int j = i + 1; j <= maxLen; j++) {
                 String sub = digits.substring(i, j);
-                Integer idx = bestByT9.get(sub);
+                Integer bestIdx = bestByT9.get(sub);
+                // Homophone alternatives only for the FINAL segment:
+                // mid-sentence alternatives destabilise the beam
+                // （我们的每一天 -> 我们得每一天）, while the final
+                // syllable is where 把/吧-style mistakes happen and
+                // bigram context can judge them.
+                // Only rescue a grammatically impossible ending
+                // （把/被/和...): introducing final homophones
+                // unconditionally crowds the top-3 with variants
+                // （我巴蜀给他/她/它 pushing out 我把书给他）.
+                int[] altIdx = (j == n && sub.length() <= 4
+                        && bestIdx != null
+                        && cannotEndSentence(words[bestIdx]))
+                        ? topByT9Short.get(sub) : null;
                 Integer ini = allowInitials && j - i >= 2
                         ? bestByInitialsT9.get(sub) : null;
                 if (ini != null && (words[ini].length() != j - i
@@ -897,6 +1038,10 @@ public final class Dict {
                     String text = (String) state[1];
                     String last = (String) state[2];
                     String prev = (String) state[3];
+                    for (int alt = 0; alt < 3; alt++) {
+                    Integer idx = altIdx != null
+                            ? (altIdx[alt] >= 0 ? altIdx[alt] : null)
+                            : (alt == 0 ? bestIdx : null);
                     if (idx != null) {
                         double v = base + Math.log((Math.min(weights[idx], 2000000) + 1.0) / 3.0e7)
                                 - 2.0 + words[idx].length() * 1.6
@@ -909,9 +1054,11 @@ public final class Dict {
                         Integer tg = prev.isEmpty() ? null : trigram.get(
                                 prev + "\u0001" + last + "\u0001" + words[idx]);
                         if (tg != null) v += Math.log(tg + 1.0) * 0.8;
+                        v += sentenceEndAdjust(words[idx], last, j == n);
                         addBeam(beam.get(j), v, text + words[idx], words[idx], last, topK);
                     }
-                    if (ini != null && !ini.equals(idx)) {
+                    }
+                    if (ini != null && !ini.equals(bestIdx)) {
                         double v = base + Math.log((Math.min(weights[ini], 2000000) + 1.0) / 3.0e7)
                                 - 4.0 + words[ini].length() * 1.6
                                 - (words[ini].length() == 1 && !func.contains(words[ini]) ? 3.0 : 0);
@@ -921,6 +1068,7 @@ public final class Dict {
                         Integer tg2 = prev.isEmpty() ? null : trigram.get(
                                 prev + "\u0001" + last + "\u0001" + words[ini]);
                         if (tg2 != null) v += Math.log(tg2 + 1.0) * 0.8;
+                        v += sentenceEndAdjust(words[ini], last, j == n);
                         addBeam(beam.get(j), v, text + words[ini], words[ini], last, topK);
                     }
                 }
@@ -935,6 +1083,38 @@ public final class Dict {
             }
         }
         return out;
+    }
+
+    // Words that cannot end a sentence: prepositions/conjunctions
+    // that require a following complement （把/被/将/对/给/让/跟/和/与/
+    // 及/或/但/因为/如果/所以/而且/但是/虽然）. A segmentation ending
+    // in one of these is almost always a homophone mistake
+    // (e.g. ...吃饭把 for ...吃饭吧, where 把 out-weighs 吧）.
+    // Multi-character words ending in these characters （拖把）
+    // are different segment words and are not penalised.
+    private static boolean cannotEndSentence(String w) {
+        switch (w) {
+            case "\u628a": case "\u88ab": case "\u5c06": case "\u5bf9":
+            case "\u7ed9": case "\u8ba9": case "\u8ddf": case "\u548c":
+            case "\u4e0e": case "\u53ca": case "\u6216": case "\u4f46":
+            case "\u56e0\u4e3a": case "\u5982\u679c": case "\u6240\u4ee5":
+            case "\u800c\u4e14": case "\u4f46\u662f": case "\u867d\u7136":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static double sentenceEndAdjust(String word, String last,
+                                            boolean atEnd) {
+        double v = 0;
+        if (atEnd && cannotEndSentence(word)) v -= 6.0;
+        // Adjacent identical single characters from separate
+        // segments （啊啊/的的） are almost always a segmentation
+        // artefact; real reduplication （天天/妈妈） is a single
+        // dictionary entry and arrives as one segment.
+        if (word.length() == 1 && word.equals(last)) v -= 8.0;
+        return v;
     }
 
     private void addBeam(List<Object[]> list, double score, String text,
@@ -1038,8 +1218,14 @@ public final class Dict {
                 int idx = bestExact(input.substring(i, j));
                 if (idx < 0) continue;
                 // log-probability style score: splitting into single
-                // characters must not beat real words
-                double v = dp[i] + Math.log((Math.min(weights[idx], 2000000) + 1.0) / 3.0e7) - 0.3;
+                // characters must not beat real words. The
+                // cannot-end-sentence penalty applies to the
+                // final segment （把 vs 吧）; homophone
+                // alternatives are not introduced here because
+                // this DP has no bigram context to judge them
+                // （买个拖把 must not become 买个拖吧）.
+                double v = dp[i] + Math.log((Math.min(weights[idx], 2000000) + 1.0) / 3.0e7) - 0.3
+                        + sentenceEndAdjust(words[idx], "", j == n);
                 if (v > dp[j]) {
                     dp[j] = v;
                     prev[j] = i;
